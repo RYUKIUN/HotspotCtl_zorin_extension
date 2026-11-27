@@ -10,7 +10,8 @@
 #   hotspotctl up  [--ssid S] [--psk P] [--band bg|a]      start; the --options are a TEMPORARY
 #                                           override: the original values are saved and put back
 #                                           by `hotspotctl down`
-#   hotspotctl down                         stop, put original values back, restore Wi-Fi
+#   hotspotctl down                         stop, delete ttvap0 if present, put saved values back
+#   hotspotctl wifi status|up|down          client-only control; never touches the radio or hotspot
 #
 # If your Wi-Fi is connected on this adapter, the hotspot runs on a second virtual
 # interface (ttvap0) so both work at once. That needs driver support (check
@@ -160,16 +161,38 @@ cmd_up() {
 
 cmd_down() {
   need_nm
-  local was=0
-  active && was=1 && nmcli connection down "$CON" >/dev/null 2>&1
+  active && nmcli connection down "$CON" >/dev/null 2>&1
   if have iw && iw dev 2>/dev/null | grep -q "Interface $AP_IF"; then
     priv "$(command -v iw)" dev "$AP_IF" del || echo "could not remove $AP_IF (remove it later: sudo iw dev $AP_IF del)" >&2
-  elif [ "$was" = 1 ]; then
-    local dev; dev="$(wifi_dev)"; [ -n "$dev" ] && nmcli device connect "$dev" >/dev/null 2>&1
   fi
   restore_orig
   echo "down"
   return 0
+}
+
+# Client-only control for the second tile. Deliberately does NOT call
+# `nmcli radio wifi` — GNOME's own Wi-Fi tile owns the radio switch.
+cmd_wifi() {
+  need_nm
+  local sub="${1:-}"
+  [ $# -gt 0 ] && shift
+  case "$sub" in
+    status)
+      local dev; dev="$(wifi_dev)"
+      [ -n "$dev" ] && nmcli -t -f DEVICE,STATE device 2>/dev/null | grep -qx "$dev:connected" && echo up || echo down
+      ;;
+    up|down)
+      local dev; dev="$(wifi_dev)"
+      [ -n "$dev" ] || die "No Wi-Fi client adapter found."
+      if [ "$sub" = up ] && nmcli radio wifi 2>/dev/null | grep -qx disabled; then
+        die "Wi-Fi radio is off. Turn it on with GNOME's own Wi-Fi tile first (this control never changes the radio)."
+      fi
+      local action; [ "$sub" = up ] && action=connect || action=disconnect
+      nmcli device "$action" "$dev" >/dev/null || die "Could not $sub Wi-Fi client on $dev."
+      echo "$sub"
+      ;;
+    *) die "Usage: hotspotctl wifi status|up|down";;
+  esac
 }
 
 case "${1:-}" in
@@ -178,5 +201,6 @@ case "${1:-}" in
   set)    shift; cmd_set "$@";;
   up)     shift; cmd_up "$@";;
   down)   cmd_down;;
-  *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 1;;
+  wifi)   shift; cmd_wifi "$@";;
+  *) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 1;;
 esac

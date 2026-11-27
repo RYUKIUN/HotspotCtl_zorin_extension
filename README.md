@@ -13,6 +13,7 @@ gnome-extensions enable hotspot-tile@local
 
 ## ใช้งาน
 - กดปุ่ม **Hotspot** ใน Quick Settings = เปิด/ปิด ลูกศรข้างปุ่ม → "Hotspot settings…" ตั้ง SSID / รหัสผ่าน / ย่าน (2.4 หรือ 5 GHz)
+- กดปุ่ม **Wi-Fi link** = connect/disconnect เฉพาะฝั่ง Wi-Fi client (`hotspotctl wifi up|down`) ไม่เปิด/ปิดวิทยุ และไม่แตะ hotspot
 - ค่าเก็บในโปรไฟล์ NetworkManager ชื่อ `Hotspot` (ตัวเดียวกับ GNOME Settings → Wi-Fi) และตั้ง `autoconnect=no` เสมอ จึงไม่ขึ้นเองตอนบูต
 - CLI: `hotspotctl status | get ssid|psk|band | set --ssid S --psk P --band bg|a | up [--ssid … --psk … --band …] | down`
   (`up` พร้อม option = override ชั่วคราว, `down` คืนค่าเดิม — tinytv ใช้ส่วนนี้)
@@ -20,7 +21,8 @@ gnome-extensions enable hotspot-tile@local
 ## Hotspot กับ Wi-Fi ทำงานแยกกันอย่างไร
 - **hotspot ไม่ต้องรอให้ต่อ Wi-Fi ก่อน** — เปิดได้ตอนไม่ต่ออะไรเลย (ถ้าวิทยุ Wi-Fi ปิดอยู่ จะเปิดให้) เป็นเครือข่ายวงในที่ให้อุปกรณ์เชื่อมได้ แต่ไม่มีเน็ตให้แชร์
 - Wi-Fi ต่ออยู่ + เปิด hotspot = ใช้พร้อมกันบนการ์ดตัวเดียว ด้วยอินเทอร์เฟซเสมือน `ttvap0` (ต้องไดรเวอร์รองรับ, สองฝั่งต้อง **ย่านเดียวกัน**, ถามรหัสผ่านผ่านหน้าต่างกราฟิก, หายเองตอนรีบูต)
-- ข้อจำกัด: ปุ่ม Wi-Fi ดั้งเดิมของ GNOME คือ "สวิตช์วิทยุ" ปิดมันแล้ว hotspot ที่ใช้วิทยุตัวเดียวกันจะดับด้วย
+- ปุ่ม Wi-Fi ดั้งเดิมของ GNOME ยังเป็น "สวิตช์วิทยุ" เหมือนเดิม: ปิดมันแล้ว hotspot ที่ใช้วิทยุตัวเดียวกันจะดับด้วย → ใช้ปุ่ม **Wi-Fi link** ของเราเมื่อต้องการตัด client แต่ยังอยากได้ hotspot
+- `hotspotctl down` ไม่ได้เชื่อม Wi-Fi กลับให้เองแล้ว (เดิมเคยทำและอาจไปติดเน็ตเวิร์กอื่นที่ไม่ตั้งใจ) ให้กด **Wi-Fi link** แทน
 
 ## สถานะการทดสอบ
-ทดสอบตรรกะของ `hotspotctl` กับ nmcli จำลองแล้ว (ตั้งค่า → เปิด → override → คืนค่า) ส่วนเสริม GNOME และ NetworkManager จริงยังไม่ได้ทดสอบ
+ทดสอบตรรกะของ `hotspotctl` กับ nmcli จำลองแล้ว (ตั้งค่า → เปิด → override → คืนค่า → Wi-Fi link connect/disconnect) ส่วนเสริม GNOME และ NetworkManager จริงยังไม่ได้ทดสอบ

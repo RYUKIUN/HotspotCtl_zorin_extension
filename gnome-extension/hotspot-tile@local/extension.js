@@ -9,6 +9,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const CTL = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'hotspotctl']);
 const ICON = 'network-wireless-hotspot-symbolic';
+const WIFI_ICON = 'network-wireless-symbolic';
 
 function run(args) {
     return new Promise(resolve => {
@@ -68,12 +69,42 @@ class HotspotToggle extends QuickSettings.QuickMenuToggle {
     }
 });
 
+// Second tile: connect/disconnect the Wi-Fi *client* only. GNOME's own Wi-Fi
+// tile stays in charge of the radio, so turning this off never kills the AP.
+const WifiLinkToggle = GObject.registerClass(
+class WifiLinkToggle extends QuickSettings.QuickMenuToggle {
+    _init() {
+        super._init({title: 'Wi-Fi link', iconName: WIFI_ICON, toggleMode: true});
+        this._busy = false;
+        this.menu.setHeader(WIFI_ICON, 'Wi-Fi link (client only)');
+        this.connect('clicked', () => this._onClicked());
+    }
+
+    async _onClicked() {
+        if (this._busy) return;
+        this._busy = true;
+        const wantOn = this.checked;
+        const r = await run(['wifi', wantOn ? 'up' : 'down']);
+        if (!r.ok)
+            Main.notifyError('Wi-Fi link', r.err || 'Failed');
+        this._busy = false;
+        await this.refresh();
+    }
+
+    async refresh() {
+        if (this._busy) return;
+        const st = await run(['wifi', 'status']);
+        this.set({checked: st.out === 'up'});
+    }
+});
+
 const HotspotIndicator = GObject.registerClass(
 class HotspotIndicator extends QuickSettings.SystemIndicator {
     _init(ext) {
         super._init();
         this.toggle = new HotspotToggle(ext);
-        this.quickSettingsItems.push(this.toggle);
+        this.wifiToggle = new WifiLinkToggle();
+        this.quickSettingsItems.push(this.toggle, this.wifiToggle);
     }
 });
 
@@ -83,18 +114,23 @@ export default class HotspotTileExtension extends Extension {
         const qs = Main.panel.statusArea.quickSettings;
         qs.addExternalIndicator(this._indicator);
 
-        // Best effort: put the tile right after the Wi-Fi/network tile.
+        // Best effort: put both tiles next to the Wi-Fi/network tile.
         try {
             const grid = qs.menu._grid;
             const net = qs._network?.quickSettingsItems?.[0];
-            if (net) grid.set_child_above_sibling(this._indicator.toggle, net);
+            if (net) {
+                grid.set_child_above_sibling(this._indicator.wifiToggle, net);
+                grid.set_child_above_sibling(this._indicator.toggle, this._indicator.wifiToggle);
+            }
         } catch (e) {
-            console.warn(`hotspot-tile: could not reorder tile: ${e.message}`);
+            console.warn(`hotspot-tile: could not reorder tiles: ${e.message}`);
         }
 
         this._indicator.toggle.refresh();
+        this._indicator.wifiToggle.refresh();
         this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 5, () => {
             this._indicator.toggle.refresh();
+            this._indicator.wifiToggle.refresh();
             return GLib.SOURCE_CONTINUE;
         });
     }
