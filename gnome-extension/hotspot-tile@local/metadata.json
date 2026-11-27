@@ -1,0 +1,7 @@
+{
+  "uuid": "hotspot-tile@local",
+  "name": "Hotspot Tile",
+  "description": "Wi-Fi hotspot on/off tile in Quick Settings (next to Wi-Fi) with SSID / password / band settings. Drives ~/.local/bin/hotspotctl.",
+  "shell-version": ["46"],
+  "version": 1
+}
