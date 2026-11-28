@@ -104,7 +104,8 @@ hotspotctl up   [--ssid S] [--psk P] [--band bg|a]    start. With options = TEMP
                                     the user's original ssid/psk/band are saved to
                                     ~/.local/state/hotspotctl/original (mode 600) once, then restored by `down`.
                                     If already up with identical values: prints "already up", exit 0.
-hotspotctl down                     stop; delete ttvap0 if present; restore saved originals; exit 0
+hotspotctl down                     stop; delete ttvap0 / P2P-GO if present; restore saved originals; exit 0
+hotspotctl mcc status|on|off        check / enable / reset the 2-channel firmware override (per boot)
 ```
 Exit code non-zero + message on stderr on failure. `HOTSPOT_CON` env var overrides the profile name
 (default `Hotspot`). The caller is responsible for re-starting the hotspot after `down` if it had been on before
@@ -127,25 +128,25 @@ Done and tested (nmcli stub **and** the real machine):
 - Critical ordering discovered: start **hostapd before `ip link set ttvap0 up`**. The interface starts as
   `managed`; bringing it up first returns `EBUSY` because the driver allows only one `managed` interface.
   hostapd switches it to `AP` and brings it up itself.
-- **Different band (Wi-Fi 5 GHz + hotspot 2.4 GHz) is NOT possible with this Linux driver**: `iw list` has
-  only `#channels <= 1`; wpa_supplicant debug says `shared radio frequencies (max len 1)` →
-  `Cannot force GO on freq (2437 MHz) as all the channels are in use`; forcing hostapd on channel 6 while the
-  client sat on channel 149 was rejected by the kernel (`Failed to set beacon parameters / Could not connect
-  to kernel driver`) while the Wi-Fi client stayed connected. Windows achieves it because the Realtek
-  Windows driver/firmware advertises MCC with two channels. Non-persistent ways forward: a second USB Wi-Fi
-  adapter for the AP, or (risky, not advised) an out-of-tree patched rtw89 loaded manually per session.
-  `tests/p2p_probe.sh` documents the failed P2P-GO probe.
+- **Different band (Wi-Fi 5 GHz + hotspot 2.4 GHz) WORKS via P2P-GO + runtime firmware override**: stock firmware
+  `rtw8852b_fw-1.bin` is 0.29.29.5, just below the kernel `BEACON_FILTER` threshold 0.29.29.7, so `iw list`
+  advertises only `#channels <= 1` and hostapd on another channel is rejected by the kernel. Copying firmware
+  0.29.29.15 into XDG state, pointing `/sys/module/firmware_class/parameters/path` at it and reloading rtw89
+  exposes a second combo `#{ managed } <= 1, #{ P2P-client, P2P-GO } <= 1, total <= 2, #channels <= 2`.
+  `hotspotctl up` does this automatically once per boot (Wi-Fi drops briefly, then NM reconnects to the original
+  SSID), then starts a **P2P Group Owner** with the requested SSID/passphrase on 2437 MHz while the client stays
+  on 5745 MHz. Verified on the real machine: custom SSID/password, WPA2-PSK, `10.42.0.1/24` + dnsmasq, uplink
+  ping 3/3, and **ESP32 joined after a reboot and streamed flawlessly**. `hotspotctl down` removes the group,
+  the stale `p2p-<dev>-N` interface and the wpa_supplicant network, and restores saved settings. `hotspotctl mcc
+  status|on|off` is the escape hatch. Nothing about the driver persists across reboot (the sysfs path is cleared
+  by reboot; only the firmware copy in XDG state remains). Driver patching was abandoned; the rollback snapshot
+  at commit `9c47b46` was never used. `tests/p2p_probe.sh` documents the probe.
 
-Still not verified: ESP joining while in concurrent mode, tile placement by eye next to the GNOME Wi-Fi tile,
-long-term USB-tethering stability after repeated mode switches.
+Still not verified: tile placement by eye next to the GNOME Wi-Fi tile, long-term USB-tethering stability after
+repeated mode switches.
 
-### Open decision (ask the owner, default in bold)
-How to give independent Wi-Fi control: (1) **add a second tile "Wi-Fi link" that only connects/disconnects the
-client side and never touches the radio — leave GNOME's own Wi-Fi tile alone**, or (2) hide GNOME's Wi-Fi tile and
-replace it. The owner has not answered yet; do not build either before asking, unless they say "go".
-Then also handle: hotspot-only mode (Wi-Fi client disconnected, radio on, AP on `wlp4s0`), both, or Wi-Fi only,
-including NM's autoconnect re-joining the client when the radio comes on (use `nmcli device disconnect` which
-temporarily blocks autoconnect for that device).
+Resolved earlier decision: keep GNOME's original Wi-Fi tile untouched; independent client control is CLI-only
+(`hotspotctl wifi up|down`) — the owner asked to remove the second "Wi-Fi link" tile.
 
 ## 7. Rules for you
 
