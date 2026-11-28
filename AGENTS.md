@@ -112,30 +112,32 @@ the override (the tinyTV launcher does that).
 
 ## 6. State: what is done / what is NOT verified
 
-Done and tested (against the nmcli **stub** only): profile creation with random initial password, `set`,
-`get`, `up` with/without overrides, saving + restoring originals, "already up" no-op, input validation.
+Done and tested (nmcli stub **and** the real machine):
+- Profile creation with random password, `set`, `get`, `up` with/without overrides, saving + restoring
+  originals, "already up" no-op, input validation.
+- `hotspotctl up/status/down` on real NM, non-concurrent: AP came up, ESP joined.
+- Tile appears in Quick Settings, `Enabled: Yes`, `State: ACTIVE`; prefs reads/writes; `get psk` works as a
+  normal user via `nmcli -s`.
+- `pkexec` from the GUI works (polkit prompt); `hotspotctl wifi up|down` does not touch the radio or drop the
+  link. The second "Wi-Fi link" tile was removed at the owner's request — CLI-only now.
+- **Concurrent mode, same band**: with Wi-Fi on 2.4 GHz ch 12, `hotspotctl up` creates `ttvap0` and runs
+  `hostapd` + `dnsmasq`. NM/wpa_supplicant cannot grab the virtual interface, so the hostapd fallback is the
+  real path, not a backup. Verified: `ttvap0` type AP, IP 10.42.0.1/24, DHCP, Wi-Fi client stayed on ch 12,
+  ping passed, `down` removed the AP without disturbing the client.
+- Critical ordering discovered: start **hostapd before `ip link set ttvap0 up`**. The interface starts as
+  `managed`; bringing it up first returns `EBUSY` because the driver allows only one `managed` interface.
+  hostapd switches it to `AP` and brings it up itself.
+- **Different band (Wi-Fi 5 GHz + hotspot 2.4 GHz) is NOT possible with this Linux driver**: `iw list` has
+  only `#channels <= 1`; wpa_supplicant debug says `shared radio frequencies (max len 1)` →
+  `Cannot force GO on freq (2437 MHz) as all the channels are in use`; forcing hostapd on channel 6 while the
+  client sat on channel 149 was rejected by the kernel (`Failed to set beacon parameters / Could not connect
+  to kernel driver`) while the Wi-Fi client stayed connected. Windows achieves it because the Realtek
+  Windows driver/firmware advertises MCC with two channels. Non-persistent ways forward: a second USB Wi-Fi
+  adapter for the AP, or (risky, not advised) an out-of-tree patched rtw89 loaded manually per session.
+  `tests/p2p_probe.sh` documents the failed P2P-GO probe.
 
-**Written but never run against real NetworkManager / GNOME Shell — verify first, in this order:**
-1. `hotspotctl up/status/down` on real NM, non-concurrent (Wi-Fi disconnected): does the AP come up and can
-   a phone join it?
-2. The tile appears in Quick Settings, toggles, and shows the SSID as subtitle. `Main.notifyError` on failure.
-3. **Tile placement** next to the Wi-Fi tile (`grid.set_child_above_sibling(toggle, net)` in a try/catch);
-   fallback is the end of the grid. Check it in GNOME 46 + Zorin's own shell tweaks.
-4. `prefs.js` loads (`gnome-extensions prefs`), reads current values via `hotspotctl get`, saves via `set`.
-   `hotspotctl get psk` uses `nmcli -s` — confirm it can read the secret as a normal user; if not, switch to
-   `pkexec`/the secret agent or store the psk differently.
-5. **Concurrent mode** (the risky one): with Wi-Fi connected on **2.4 GHz**, `hotspotctl up` creates `ttvap0`,
-   NM accepts the AP profile on it (`nmcli device set ttvap0 managed yes`; profile
-   `connection.interface-name ttvap0`, `802-11-wireless.channel <sta channel>`), a phone can join, and the
-   uplink Wi-Fi stays connected. The rtw89 driver may misbehave; if NM refuses AP on a virtual interface, the
-   documented fallback is `hostapd` + `dnsmasq` on `ttvap0` (still non-persistent, still via `hotspotctl`).
-   MAC for `ttvap0` is the parent's last byte + 1.
-6. `hotspotctl down` after concurrent mode: removes `ttvap0` (privileged), and must **not** disturb the
-   Wi-Fi client connection.
-7. `pkexec iw …` works from the GUI (no TTY) — `priv()` picks `pkexec` when stdin/stdout are not a TTY.
-
-Possible issues to look for: `nmcli device connect` after `down` reconnecting Wi-Fi to an unintended network;
-radio-on wait loop; `sta_band` parsing when `iw` prints no channel; races right after `interface add`.
+Still not verified: ESP joining while in concurrent mode, tile placement by eye next to the GNOME Wi-Fi tile,
+long-term USB-tethering stability after repeated mode switches.
 
 ### Open decision (ask the owner, default in bold)
 How to give independent Wi-Fi control: (1) **add a second tile "Wi-Fi link" that only connects/disconnects the

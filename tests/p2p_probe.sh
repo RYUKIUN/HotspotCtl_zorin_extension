@@ -3,6 +3,9 @@
 # Wi-Fi client stays connected on 5 GHz? This is the MCC path that Linux's
 # rtw89 driver implements (STA + P2P-GO), unlike STA + AP.
 #
+# Result on this machine (2026-11-28): FAIL — wpa_supplicant reports
+# "shared radio frequencies (max len 1)" and "Cannot force GO on freq (2437
+# MHz) as all the channels are in use". Kept as a reproducible negative test.
 # It never touches `nmcli radio`, never disconnects the client, and removes
 # the group on exit unless --keep is given. Nothing is installed or enabled.
 set -uo pipefail
