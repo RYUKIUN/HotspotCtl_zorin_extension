@@ -76,16 +76,33 @@ cleanup() {
 case "$ACTION" in
   start)
     PHY="${3:-phy0}"; MAC="${4:-}"
+    echo "step: cleanup" >&2
     cleanup || exit 1
+    echo "step: create $AP_IF" >&2
     for i in $(seq 1 15); do
       "$IW" phy "$PHY" interface add "$AP_IF" type __ap ${MAC:+addr "$MAC"} && break
       sleep 0.2
     done
     "$IW" dev "$AP_IF" info >/dev/null 2>&1 || { echo "could not create $AP_IF (see iw errors above)" >&2; exit 1; }
-    "$NMCLI" device set "$AP_IF" managed no >/dev/null 2>&1 || true
+    sleep 0.5
+    echo "step: unmanage in NM" >&2
+    for i in $(seq 1 10); do
+      "$NMCLI" device set "$AP_IF" managed no >/dev/null 2>&1 && break
+      sleep 0.2
+    done
+    echo "step: ip addr" >&2
     "$IP" addr flush dev "$AP_IF" 2>/dev/null || true
-    "$IP" addr add 10.42.0.1/24 dev "$AP_IF" || exit 1
-    "$IP" link set "$AP_IF" up || exit 1
+    for i in $(seq 1 15); do
+      "$IP" addr add 10.42.0.1/24 dev "$AP_IF" && break
+      sleep 0.2
+    done
+    "$IP" -o addr show dev "$AP_IF" 2>/dev/null | grep -q '10\.42\.0\.1/24' || { echo "could not add address" >&2; exit 1; }
+    echo "step: ip link up" >&2
+    for i in $(seq 1 15); do
+      "$IP" link set "$AP_IF" up && break
+      sleep 0.2
+    done
+    "$IP" -o link show dev "$AP_IF" 2>/dev/null | grep -q 'UP' || { echo "could not bring interface up" >&2; exit 1; }
     rm -f "$STATE_DIR/hostapd.pid" "$STATE_DIR/dnsmasq.pid"
     : > "$STATE_DIR/hostapd.log"
     "$HP" -B -P "$STATE_DIR/hostapd.pid" "$STATE_DIR/hostapd.conf" >> "$STATE_DIR/hostapd.log" 2>&1 || {
