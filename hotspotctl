@@ -97,12 +97,10 @@ case "$ACTION" in
       sleep 0.2
     done
     "$IP" -o addr show dev "$AP_IF" 2>/dev/null | grep -q '10\.42\.0\.1/24' || { echo "could not add address" >&2; exit 1; }
-    echo "step: ip link up" >&2
-    for i in $(seq 1 15); do
-      "$IP" link set "$AP_IF" up && break
-      sleep 0.2
-    done
-    "$IP" -o link show dev "$AP_IF" 2>/dev/null | grep -q 'UP' || { echo "could not bring interface up" >&2; exit 1; }
+    # hostapd itself switches the interface to AP mode and brings it UP. Doing
+    # `ip link set up` first fails with EBUSY: the driver allows only one
+    # managed interface, and the Wi-Fi client is already a managed one.
+    echo "step: hostapd" >&2
     rm -f "$STATE_DIR/hostapd.pid" "$STATE_DIR/dnsmasq.pid"
     : > "$STATE_DIR/hostapd.log"
     "$HP" -B -P "$STATE_DIR/hostapd.pid" "$STATE_DIR/hostapd.conf" >> "$STATE_DIR/hostapd.log" 2>&1 || {
@@ -114,6 +112,8 @@ case "$ACTION" in
     if ! ps -p "$(cat "$STATE_DIR/hostapd.pid" 2>/dev/null || echo 0)" >/dev/null 2>&1; then
       echo "hostapd exited:" >&2; tail -n 20 "$STATE_DIR/hostapd.log" >&2; exit 1
     fi
+    "$IP" -o link show dev "$AP_IF" 2>/dev/null | grep -q 'UP' || { echo "interface not up after hostapd" >&2; exit 1; }
+    echo "step: dnsmasq" >&2
     "$DM" --conf-file="$STATE_DIR/dnsmasq.conf" --pid-file="$STATE_DIR/dnsmasq.pid" --log-facility="$STATE_DIR/dnsmasq.log" || {
       echo "dnsmasq failed:" >&2; tail -n 20 "$STATE_DIR/dnsmasq.log" >&2; exit 1; }
     ;;
