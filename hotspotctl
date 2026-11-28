@@ -49,6 +49,9 @@ write_priv_helper() {
 #!/bin/bash
 set -u
 STATE_DIR="$1"; ACTION="$2"; AP_IF=ttvap0
+LOG="$STATE_DIR/priv.log"; : > "$LOG"; exec 2>> "$LOG"
+chmod 644 "$LOG" 2>/dev/null || true
+echo "--- $(date +%T) action=$2" >&2
 IP=/usr/sbin/ip; IW=/usr/sbin/iw; NMCLI=/usr/bin/nmcli
 HP=/usr/sbin/hostapd; DM=/usr/sbin/dnsmasq
 case "$ACTION" in
@@ -71,10 +74,10 @@ case "$ACTION" in
     PHY="${3:-phy0}"; MAC="${4:-}"
     "$0" "$STATE_DIR" cleanup || exit 1
     for i in $(seq 1 15); do
-      "$IW" phy "$PHY" interface add "$AP_IF" type __ap ${MAC:+addr "$MAC"} 2>/dev/null && break
+      "$IW" phy "$PHY" interface add "$AP_IF" type __ap ${MAC:+addr "$MAC"} && break
       sleep 0.2
     done
-    "$IW" dev "$AP_IF" info >/dev/null 2>&1 || { echo "could not create $AP_IF" >&2; exit 1; }
+    "$IW" dev "$AP_IF" info >/dev/null 2>&1 || { echo "could not create $AP_IF (see iw errors above)" >&2; exit 1; }
     "$NMCLI" device set "$AP_IF" managed no >/dev/null 2>&1 || true
     "$IP" addr flush dev "$AP_IF" 2>/dev/null || true
     "$IP" addr add 10.42.0.1/24 dev "$AP_IF" || exit 1
@@ -261,7 +264,7 @@ EOF
     chmod 600 "$HP_CONF" "$DM_CONF"
     write_priv_helper
     priv "$PRIV" "$STATE_DIR" start "${phy:-phy0}" "$(printf '%s:%02x' "${mac%:*}" "$last")" \
-      || die "hostapd fallback failed (see $HP_CONF; hostapd log: $(tail -n 5 "$STATE_DIR/hostapd.log" 2>/dev/null | tr '\n' ' '))."
+      || die "hotspot fallback failed (see $HP_CONF; helper log: $(tail -n 12 "$STATE_DIR/priv.log" 2>/dev/null | tr '\n' ' '))."
     echo hostapd > "$MODE"
     echo "up"
     return 0
