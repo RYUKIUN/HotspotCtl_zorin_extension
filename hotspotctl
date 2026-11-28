@@ -79,8 +79,19 @@ case "$ACTION" in
     "$IP" addr flush dev "$AP_IF" 2>/dev/null || true
     "$IP" addr add 10.42.0.1/24 dev "$AP_IF" || exit 1
     "$IP" link set "$AP_IF" up || exit 1
-    "$HP" -B -P "$STATE_DIR/hostapd.pid" "$STATE_DIR/hostapd.conf" || exit 1
-    "$DM" --conf-file="$STATE_DIR/dnsmasq.conf" --pid-file="$STATE_DIR/dnsmasq.pid" --log-facility="$STATE_DIR/dnsmasq.log" || exit 1
+    rm -f "$STATE_DIR/hostapd.pid" "$STATE_DIR/dnsmasq.pid"
+    : > "$STATE_DIR/hostapd.log"
+    "$HP" -B -P "$STATE_DIR/hostapd.pid" "$STATE_DIR/hostapd.conf" >> "$STATE_DIR/hostapd.log" 2>&1 || {
+      echo "hostapd failed:" >&2; tail -n 20 "$STATE_DIR/hostapd.log" >&2; exit 1; }
+    for i in $(seq 1 20); do
+      [ -f "$STATE_DIR/hostapd.pid" ] && ps -p "$(cat "$STATE_DIR/hostapd.pid")" >/dev/null 2>&1 && break
+      sleep 0.1
+    done
+    if ! ps -p "$(cat "$STATE_DIR/hostapd.pid" 2>/dev/null || echo 0)" >/dev/null 2>&1; then
+      echo "hostapd exited:" >&2; tail -n 20 "$STATE_DIR/hostapd.log" >&2; exit 1
+    fi
+    "$DM" --conf-file="$STATE_DIR/dnsmasq.conf" --pid-file="$STATE_DIR/dnsmasq.pid" --log-facility="$STATE_DIR/dnsmasq.log" || {
+      echo "dnsmasq failed:" >&2; tail -n 20 "$STATE_DIR/dnsmasq.log" >&2; exit 1; }
     ;;
   stop)
     "$0" "$STATE_DIR" cleanup || exit 1
@@ -250,7 +261,7 @@ EOF
     chmod 600 "$HP_CONF" "$DM_CONF"
     write_priv_helper
     priv "$PRIV" "$STATE_DIR" start "${phy:-phy0}" "$(printf '%s:%02x' "${mac%:*}" "$last")" \
-      || die "hostapd fallback failed (see $HP_CONF)."
+      || die "hostapd fallback failed (see $HP_CONF; hostapd log: $(tail -n 5 "$STATE_DIR/hostapd.log" 2>/dev/null | tr '\n' ' '))."
     echo hostapd > "$MODE"
     echo "up"
     return 0
