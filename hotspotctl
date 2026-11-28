@@ -52,22 +52,40 @@ STATE_DIR="$1"; ACTION="$2"; AP_IF=ttvap0
 IP=/usr/sbin/ip; IW=/usr/sbin/iw; NMCLI=/usr/bin/nmcli
 HP=/usr/sbin/hostapd; DM=/usr/sbin/dnsmasq
 case "$ACTION" in
+  cleanup)
+    # A previous run may have left hostapd/dnsmasq holding the interface even
+    # though their pid files are gone or stale. Stop those first, otherwise
+    # deleting/adding the interface fails with "Device or resource busy".
+    [ -f "$STATE_DIR/hostapd.pid" ] && kill "$(cat "$STATE_DIR/hostapd.pid")" 2>/dev/null || true
+    [ -f "$STATE_DIR/dnsmasq.pid" ] && kill "$(cat "$STATE_DIR/dnsmasq.pid")" 2>/dev/null || true
+    pkill -f "$STATE_DIR/hostapd.conf" 2>/dev/null || true
+    pkill -f "$STATE_DIR/dnsmasq.conf" 2>/dev/null || true
+    for i in $(seq 1 15); do
+      "$IW" dev "$AP_IF" info >/dev/null 2>&1 || break
+      "$IW" dev "$AP_IF" del 2>/dev/null && break
+      sleep 0.2
+    done
+    "$IW" dev "$AP_IF" info >/dev/null 2>&1 && { echo "could not remove stale $AP_IF" >&2; exit 1; }
+    ;;
   start)
     PHY="${3:-phy0}"; MAC="${4:-}"
-    "$IW" dev "$AP_IF" del 2>/dev/null || true
-    "$IW" phy "$PHY" interface add "$AP_IF" type __ap ${MAC:+addr "$MAC"} || exit 1
+    "$0" "$STATE_DIR" cleanup || exit 1
+    for i in $(seq 1 15); do
+      "$IW" phy "$PHY" interface add "$AP_IF" type __ap ${MAC:+addr "$MAC"} 2>/dev/null && break
+      sleep 0.2
+    done
+    "$IW" dev "$AP_IF" info >/dev/null 2>&1 || { echo "could not create $AP_IF" >&2; exit 1; }
     "$NMCLI" device set "$AP_IF" managed no >/dev/null 2>&1 || true
+    "$IP" addr flush dev "$AP_IF" 2>/dev/null || true
     "$IP" addr add 10.42.0.1/24 dev "$AP_IF" || exit 1
     "$IP" link set "$AP_IF" up || exit 1
     "$HP" -B -P "$STATE_DIR/hostapd.pid" "$STATE_DIR/hostapd.conf" || exit 1
     "$DM" --conf-file="$STATE_DIR/dnsmasq.conf" --pid-file="$STATE_DIR/dnsmasq.pid" --log-facility="$STATE_DIR/dnsmasq.log" || exit 1
     ;;
   stop)
-    [ -f "$STATE_DIR/hostapd.pid" ] && kill "$(cat "$STATE_DIR/hostapd.pid")" 2>/dev/null || true
-    [ -f "$STATE_DIR/dnsmasq.pid" ] && kill "$(cat "$STATE_DIR/dnsmasq.pid")" 2>/dev/null || true
+    "$0" "$STATE_DIR" cleanup || exit 1
     "$IP" addr flush dev "$AP_IF" 2>/dev/null || true
     "$IP" link set "$AP_IF" down 2>/dev/null || true
-    "$IW" dev "$AP_IF" del 2>/dev/null || true
     rm -f "$STATE_DIR/hostapd.pid" "$STATE_DIR/dnsmasq.pid"
     ;;
 esac
@@ -159,6 +177,10 @@ cmd_up() {
   if [ -f "$MODE" ] && grep -qx hostapd "$MODE" &&
      [ -f "$HP_PID" ] && ps -p "$(cat "$HP_PID")" >/dev/null 2>&1; then
     [ "$differs" = 0 ] && { echo "already up"; return 0; }
+    cmd_down >/dev/null 2>&1 || true
+  elif [ -f "$MODE" ] && grep -qx hostapd "$MODE" &&
+       have iw && iw dev 2>/dev/null | grep -q "Interface $AP_IF"; then
+    # Stale interface from a crashed/dead hostapd: clean it before restarting.
     cmd_down >/dev/null 2>&1 || true
   elif active; then
     [ "$differs" = 0 ] && { echo "already up"; return 0; }
