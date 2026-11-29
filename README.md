@@ -1,4 +1,4 @@
-# hotspot-tile
+# hotspotCtl
 
 **Run a Wi-Fi hotspot on a different band than your own Wi-Fi connection, on one Realtek card, from a single GNOME Quick Settings tile.**
 
