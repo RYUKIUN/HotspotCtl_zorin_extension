@@ -1,37 +1,163 @@
 # hotspot-tile
 
-ปุ่ม Wi-Fi Hotspot ใน Quick Settings ของ GNOME Shell 46 (Zorin OS 18) + คำสั่ง `hotspotctl`
-เป็นโปรเจกต์อิสระ ไม่เกี่ยวกับ S3-tinyTV (tinytv อยู่ฝั่ง Windows แค่เรียก `hotspotctl` ถ้าติดตั้งไว้)
-เครื่อง Linux นี้เก็บแค่โปรเจกต์นี้ (`~/Documents/VScode project/hotspot-tile` + symlink `~/.local/bin/hotspotctl`);
-`~/Documents/tv` เป็นแค่ working copy ของสคริปต์ streamer ที่จะไปอัปเดตฝั่ง Windows ไม่ใช่ส่วนของโปรเจกต์นี้
+**Run a Wi-Fi hotspot on a different band than your own Wi-Fi connection, on one Realtek card, from a single GNOME Quick Settings tile.**
 
-## ติดตั้ง (ระดับ user ไม่ใช้ sudo)
+Normally a laptop with a Realtek RTL8852BE (`rtw89`) can run a hotspot and a Wi-Fi client together only if both use the same channel. `hotspot-tile` removes that limit: stay online on 5 GHz and host a 2.4 GHz hotspot at the same time. Without Wi-Fi, or with the same band, it falls back to simpler modes automatically. The tile is a thin front end for `hotspotctl`, a small command-line tool that does the actual work.
+
+> **Target:** GNOME Shell 46 (developed on Zorin OS 18) · NetworkManager · user-level install, no `sudo` for setup
+
+It is a standalone project. It was originally built because [S3-tinyTV](https://github.com/RYUKIUN/S3-tinyTV) (an ESP32-S3 wireless extended monitor) needs a 2.4 GHz network that the PC can host while staying online on 5 GHz, and tinyTV can call `hotspotctl` for that. Nothing here depends on tinyTV, and you can use it for anything that needs a hotspot.
+
+**Keywords:** RTL8852BE, rtw89, P2P-GO, concurrent STA+AP, MCC, NetworkManager, hostapd
+
+---
+
+## Features
+
+- **Quick Settings tile** to turn the hotspot on or off, showing the current SSID as its subtitle.
+- **Settings dialog** (arrow on the tile → *Hotspot settings…*) for SSID, password and band.
+- **Works without Wi-Fi.** The hotspot does not need an existing connection; it only needs the radio on (it switches the radio on if needed).
+- **Wi-Fi + hotspot at the same time** on a single adapter, using a virtual interface (`ttvap0`).
+- **Different-band mode** (e.g. client on 5 GHz, hotspot on 2.4 GHz) for Realtek `rtw89` cards such as the RTL8852BE. See [Different-band mode](#different-band-mode-realtek-rtw89).
+- **Temporary overrides.** `hotspotctl up --ssid … --psk … --band …` applies settings for one session, and `down` restores your saved ones.
+- **Nothing sticks around.** No systemd units, no sudoers edits, no firewall rules, and `autoconnect` is always off, so the hotspot never starts on boot.
+
+## Install
+
 ```bash
 ./install.sh
-# X11: กด Alt+F2 พิมพ์ r Enter (Wayland: logout/login)
+```
+
+Then reload GNOME Shell so it notices the new extension and enable it:
+
+```bash
+# X11:     press Alt+F2, type  r  and press Enter
+# Wayland: log out and back in
 gnome-extensions enable hotspot-tile@local
 ```
-ถอนการติดตั้ง: `./install.sh --uninstall`
 
-## ใช้งาน
-- กดปุ่ม **Hotspot** ใน Quick Settings = เปิด/ปิด ลูกศรข้างปุ่ม → "Hotspot settings…" ตั้ง SSID / รหัสผ่าน / ย่าน (2.4 หรือ 5 GHz)
-- ใช้ tile Wi-Fi ดั้งเดิมของ GNOME ตามปกติ (คำสั่ง `hotspotctl wifi status|up|down` ยังมีอยู่สำหรับใช้งานจาก CLI แต่ไม่แสดงเป็น tile)
-- ค่าเก็บในโปรไฟล์ NetworkManager ชื่อ `Hotspot` (ตัวเดียวกับ GNOME Settings → Wi-Fi) และตั้ง `autoconnect=no` เสมอ จึงไม่ขึ้นเองตอนบูต
-- CLI: `hotspotctl status | get ssid|psk|band | set --ssid S --psk P --band bg|a | up [--ssid … --psk … --band …] | down`
-  (`up` พร้อม option = override ชั่วคราว, `down` คืนค่าเดิม — tinytv ใช้ส่วนนี้)
-- CLI เพิ่มสำหรับกรณีคนละย่าน: `hotspotctl mcc status|on|off` (ดู/เปิด/รีเซ็ต firmware override; ปกติ `up` ทำให้เอง)
+If it reports that the extension does not exist, reload the shell once more and retry.
 
-## Hotspot กับ Wi-Fi ทำงานแยกกันอย่างไร
-- **hotspot ไม่ต้องรอให้ต่อ Wi-Fi ก่อน** — เปิดได้ตอนไม่ต่ออะไรเลย (ถ้าวิทยุ Wi-Fi ปิดอยู่ จะเปิดให้) เป็นเครือข่ายวงในที่ให้อุปกรณ์เชื่อมได้ แต่ไม่มีเน็ตให้แชร์
-- Wi-Fi ต่ออยู่ + เปิด hotspot = ใช้พร้อมกันบนการ์ดตัวเดียว ด้วยอินเทอร์เฟซเสมือน `ttvap0` (ต้องไดรเวอร์รองรับ, สองฝั่งต้อง **ย่านเดียวกัน**, ถามรหัสผ่านผ่านหน้าต่าง `pkexec`, หายเองตอนรีบูต)
-- ลำดับสำคัญ: `hostapd` ต้องสตาร์ท**ก่อน** `ip link set ttvap0 up` — hostapd จะเปลี่ยน interface เป็น type `AP` แล้ว bring up เอง ถ้า `ip link up` ก่อนจะโดน `EBUSY` เพราะ driver อนุญาต `managed` ได้แค่ 1 ตัว (client ก็เป็น managed อยู่แล้ว)
-- บนการ์ดนี้ NetworkManager/wpa_supplicant **ไม่สามารถ grab `ttvap0` ได้** จึงใช้ `hostapd` + `dnsmasq` เลี้ยง AP แทน (ต้องมีแพ็กเกจ `hostapd`; service ถูก mask ไว้ไม่ติดบูต) ได้ IP `10.42.0.1/24` และ DHCP `10.42.0.2–30`
-- **คนละย่าน (Wi-Fi 5 GHz + hotspot 2.4 GHz) ทำได้แล้ว** ด้วย P2P-GO + เปลี่ยน firmware ชั่วคราว: firmware เดิม `rtw8852b_fw-1.bin` คือ 0.29.29.5 ต่ำกว่าเกณฑ์ `BEACON_FILTER` ของ kernel (0.29.29.7) เลยประกาศ only `#channels <= 1`. `hotspotctl up` จะก็อป firmware 0.29.29.15 ไปไว้ใน `~/.local/state/hotspotctl/firmware/`, ตั้ง `/sys/module/firmware_class/parameters/path` แล้ว reload `rtw89` **ครั้งเดียวต่อการเปิดเครื่อง** ก่อน reload โปรแกรมจะจำ connection/SSID ที่ใช้อยู่ แล้วสั่ง `nmcli connection up <connection เดิม> ifname <dev>` ทันทีที่ adapter กลับมา (ไม่รอ ~20 วิแล้วไปยิง `wifi connect` ซ้ำตอน NM กำลัง associate — จุดที่เคยทำให้หลุดแล้วต้องกด reconnect เอง) วัดบนเครื่องจริง 29 พ.ย.: reload `20:12:43–44` → Wi-Fi กลับเอง `20:12:50–51` → GO ขึ้น `20:12:57` หลังจากนั้น `iw list` มี combo ที่สอง `#channels <= 2` → เปิด **P2P-GO** ด้วย SSID/รหัสที่ต้องการบน channel 6 (2437 MHz) ขณะ client ยังอยู่ channel 149 (5745 MHz) ได้ IP `10.42.0.1/24` + DHCP เหมือนเดิม
-- ถ้าต้องการตรวจ/รีเซ็ตส่วนนี้ใช้ `hotspotctl mcc status|on|off` — ค่าที่ `/sys` หายไปตอน reboot เอง (ไม่มี systemd/sudoers/iptables/`autoconnect=yes`) มีแค่ไฟล์ firmware ใน state dir ที่เก็บไว้
-- ⚠️ ครั้งแรกที่เปิดโหมดคนละย่าน Wi-Fi จะหลุดชั่วคราวจากการ reload ไดรเวอร์ — ในเครื่องนี้ USB tethering ยังใช้ได้ระหว่างนั้น แต่ยังควรเช็ค `nmcli device status` และ `ping 8.8.8.8` หลังเปิด/ปิดทุกครั้ง อย่าถือว่าเน็ตยังอยู่โดยไม่ได้เช็ค
-- ปุ่ม Wi-Fi ดั้งเดิมของ GNOME ยังเป็น "สวิตช์วิทยุ" เหมือนเดิม: ปิดมันแล้ว hotspot ที่ใช้วิทยุตัวเดียวกันจะดับด้วย → ถ้าต้องการตัด client แบบแยกวิทยุให้ใช้ `hotspotctl wifi down` จาก CLI
-- `hotspotctl down` ไม่ได้เชื่อม Wi-Fi กลับให้เองแล้ว (เดิมเคยทำและอาจไปติดเน็ตเวิร์กอื่นที่ไม่ตั้งใจ) ให้ใช้ `hotspotctl wifi up` หรือ tile Wi-Fi ของ GNOME แทน
+The installer copies the extension to `~/.local/share/gnome-shell/extensions/` and symlinks `hotspotctl` to `~/.local/bin/`, so keep the cloned folder where it is. To remove everything:
 
-## สถานะการทดสอบ
-ทดสอบตรรกะกับ nmcli จำลองแล้ว (ตั้งค่า → เปิด → override → คืนค่า → Wi-Fi link) และทดสอบกับเครื่องจริงแล้ว: เปิด/ปิด hotspot แบบไม่พร้อม Wi-Fi, tile โผล่ใน Quick Settings (Enabled/ACTIVE), prefs เปลี่ยน SSID/รหัสผ่านจน ESP เชื่อมได้, concurrent mode ด้วย hostapd แบบ**ย่านเดียวกัน** (`ttvap0` type AP, client ยังติด Wi-Fi เดิม, `down` ลบ AP ได้โดยไม่กระทบ client), `hotspotctl wifi up|down` ไม่ตัดเน็ต, และ concurrent **คนละย่าน** ด้วย P2P-GO (GO อยู่ channel 6 / client อยู่ channel 149, ping 3/3, ESP32 join ได้และ stream ทำงานหลัง reboot)
-ยังไม่ได้ทดสอบ: ตำแหน่ง tile ด้วยตา และเสถียรภาพของ USB tethering หลังสลับโหมดหลายรอบ
+```bash
+./install.sh --uninstall
+```
+
+### Requirements
+
+| Needed for | Packages |
+|---|---|
+| Basic hotspot (no Wi-Fi client) | `network-manager` (`nmcli`) |
+| Wi-Fi + hotspot together | `iw`, `hostapd`, `dnsmasq` |
+| Different-band mode | `wpa_supplicant` (`wpa_cli`), `curl` (used once to fetch firmware) |
+| Privileged steps | `sudo` in a terminal, or `pkexec` (a graphical password prompt) otherwise |
+
+```bash
+sudo apt install iw hostapd dnsmasq wpasupplicant
+sudo systemctl mask hostapd   # optional: stops the package's own service from starting on boot
+```
+
+## Usage
+
+### The tile
+
+- **Click** the *Hotspot* tile to switch it on or off.
+- Open the arrow next to it → **Hotspot settings…** to set the SSID, password (8+ characters) and band (2.4 or 5 GHz). Changes apply the next time the hotspot starts.
+- GNOME's own Wi-Fi tile is unchanged and still controls the Wi-Fi radio.
+
+Settings live in the NetworkManager profile named `Hotspot`, the same one GNOME Settings → Wi-Fi uses, so everything stays in sync.
+
+### The CLI
+
+```text
+hotspotctl status                          # prints "up" or "down"
+hotspotctl get ssid|psk|band               # band: bg = 2.4 GHz, a = 5 GHz
+hotspotctl set [--ssid S] [--psk P] [--band bg|a]    # permanent change
+hotspotctl up  [--ssid S] [--psk P] [--band bg|a]    # start; options are a TEMPORARY override
+hotspotctl down                            # stop, remove ttvap0, restore saved values
+hotspotctl wifi status|up|down             # control only the Wi-Fi client (never touches the radio)
+hotspotctl mcc status|on|off               # inspect/enable/reset different-band mode
+```
+
+Example: start a throwaway 2.4 GHz network, then go back to your normal settings.
+
+```bash
+hotspotctl up --ssid LabNet --psk correcthorse --band bg
+# ...use it...
+hotspotctl down      # your original SSID / password / band are put back
+```
+
+Environment variable: `HOTSPOT_CON` selects a different NetworkManager profile name (default `Hotspot`).
+
+## How it works
+
+`hotspotctl` picks one of three modes each time you run `up`:
+
+| Situation | Mode | How the AP is run |
+|---|---|---|
+| Wi-Fi not connected | `nm` | Plain NetworkManager hotspot profile (`ipv4.method shared`) |
+| Wi-Fi connected, **same band** as the hotspot | `hostapd` | Virtual interface `ttvap0` + `hostapd` + `dnsmasq` |
+| Wi-Fi connected, **different band** | `p2p` | Wi-Fi P2P Group Owner via `wpa_supplicant` + `dnsmasq` (needs two-channel support) |
+
+In the concurrent modes the hotspot network is `10.42.0.1/24` with DHCP leases from `10.42.0.2` to `10.42.0.30`. It is a local network for connected devices; `hotspotctl` does not set up NAT or internet forwarding in these modes.
+
+Notes on the same-band mode, in case you are debugging your own card:
+
+- The driver must support a `managed` + `AP` interface combination (check `iw list | grep -A4 "valid interface combinations"`), and both must share one channel.
+- `hostapd` has to start **before** the interface is brought up. It switches the interface to AP mode itself, and an earlier `ip link set up` fails with `EBUSY` because the driver allows only one `managed` interface.
+- On the development machine NetworkManager/wpa_supplicant could not take over the second interface, hence `hostapd` + `dnsmasq` instead.
+
+Everything privileged goes through one generated helper script (in `~/.local/state/hotspotctl/`), so a full start or stop needs only a single password prompt.
+
+### Different-band mode (Realtek `rtw89`)
+
+Running Wi-Fi on one band and a hotspot on another needs the driver's two-channel (MCC) combination. On the RTL8852B, the stock firmware `0.29.29.5` is just below the kernel's `BEACON_FILTER` threshold (`0.29.29.7`), so the driver only advertises one channel.
+
+When you ask for a different-band hotspot, `hotspotctl up` will:
+
+1. Copy a newer firmware (0.29.29.15) from `linux-firmware` into `~/.local/state/hotspotctl/firmware/` (one-time download, needs `curl`).
+2. Point `/sys/module/firmware_class/parameters/path` at it and reload `rtw89`. This happens **once per boot**.
+3. Reconnect the Wi-Fi connection that was active before the reload.
+4. Start a P2P Group Owner on the hotspot's band with your SSID and password.
+
+Measured on the development machine (29 Nov 2026): Wi-Fi client on channel 149 (5 GHz) with the hotspot on channel 6 (2.4 GHz) at the same time, with an ESP32 joining and streaming.
+
+`hotspotctl mcc status|on|off` lets you check, enable or reset step 2 manually. The `/sys` setting disappears at reboot; only the firmware file stays in the state directory.
+
+> **Heads-up:** the first time you use this mode in a session, Wi-Fi drops briefly while the driver reloads. After enabling or disabling it, check `nmcli device status` (and e.g. `ping 8.8.8.8`) rather than assuming you are still online.
+
+This mode is specific to hardware that exposes the same limitation. On other adapters, same-band concurrent mode (or a hotspot without Wi-Fi) is what you get.
+
+## Good to know
+
+- **GNOME's Wi-Fi tile is still the radio switch.** Turning it off also turns off a hotspot that shares the radio. To disconnect only the client, run `hotspotctl wifi down`.
+- **`hotspotctl down` does not reconnect Wi-Fi.** It used to, and that could join an unintended network. Use `hotspotctl wifi up` or the GNOME tile.
+- **Reboot clears the temporary parts** (virtual interfaces, the firmware path override). The hotspot never autostarts.
+- **ESP32 and many IoT boards are 2.4 GHz only.** Keep the band on 2.4 GHz for them.
+- The extension targets GNOME Shell 46 only; other versions may refuse to load it.
+
+## Testing
+
+`tests/run_test.sh` runs `hotspotctl` against a stub `nmcli` (set → up → override → restore → Wi-Fi client control → bad input):
+
+```bash
+tests/run_test.sh ./hotspotctl
+```
+
+`tests/p2p_probe.sh` is a non-persistent probe that checks whether your card can run a P2P Group Owner on one band while the client stays on another.
+
+Verified on real hardware: hotspot without Wi-Fi, tile and settings dialog, same-band concurrent mode, different-band concurrent mode (ping and ESP32 join), and `wifi up|down` without dropping the connection. Not yet verified: the tile's exact position by eye, and USB-tethering stability after many mode switches.
+
+## Project layout
+
+```text
+hotspotctl                              CLI that does all the work
+install.sh                              user-level installer / uninstaller
+gnome-extension/hotspot-tile@local/     Quick Settings tile (extension.js) and settings dialog (prefs.js)
+tests/                                  stub-based test and the P2P probe
+```
+
+## License
+
+[MIT](LICENSE)
