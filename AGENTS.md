@@ -133,8 +133,12 @@ Done and tested (nmcli stub **and** the real machine):
   advertises only `#channels <= 1` and hostapd on another channel is rejected by the kernel. Copying firmware
   0.29.29.15 into XDG state, pointing `/sys/module/firmware_class/parameters/path` at it and reloading rtw89
   exposes a second combo `#{ managed } <= 1, #{ P2P-client, P2P-GO } <= 1, total <= 2, #channels <= 2`.
-  `hotspotctl up` does this automatically once per boot (Wi-Fi drops briefly, then NM reconnects to the original
-  SSID), then starts a **P2P Group Owner** with the requested SSID/passphrase on 2437 MHz while the client stays
+  `hotspotctl up` does this automatically once per boot. The helper captures the active NM connection name and
+  SSID before the reload and calls `nmcli connection up <same connection> ifname <dev>` as soon as the adapter
+  reappears, instead of waiting ~20 s for NM's autoconnect and then racing it with a second `wifi connect`.
+  Verified on the real machine (2026-11-29): reload at 20:12:43–44, Wi-Fi back at 20:12:50–51 with **no manual
+  reconnect**, GO up at 20:12:57; `mcc on` uses the same helper. Then it starts a **P2P Group Owner** with the
+  requested SSID/passphrase on 2437 MHz while the client stays
   on 5745 MHz. Verified on the real machine: custom SSID/password, WPA2-PSK, `10.42.0.1/24` + dnsmasq, uplink
   ping 3/3, and **ESP32 joined after a reboot and streamed flawlessly**. `hotspotctl down` removes the group,
   the stale `p2p-<dev>-N` interface and the wpa_supplicant network, and restores saved settings. `hotspotctl mcc
