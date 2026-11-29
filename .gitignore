@@ -1,0 +1,10 @@
+# Local scratch / old patch work — never publish
+stash-work.patch
+
+# Generated runtime files
+*.log
+*.pid
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
