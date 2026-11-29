@@ -289,6 +289,42 @@ ensure_firmware() {
     || die "Could not download the newer rtw89 firmware (check the internet)."
 }
 
+# The driver reload drops the client. NM does reconnect on its own, but only
+# after ~16 s, and firing a second activation while it is associating tears the
+# link down again ("disconnecting for new activation request"). So activate the
+# exact same connection as soon as the device is usable, then just watch NM.
+# Nothing is written to the profile: this only brings up what was already up.
+reconnect_client() {
+  local dev="$1" conn="$2" ssid="$3"
+  local state cur i tries=0
+  for i in $(seq 1 300); do                 # 30 s at 0.1 s per poll
+    state="$(nmcli -t -f DEVICE,STATE device 2>/dev/null | awk -F: -v d="$dev" '$1==d{print $2; exit}')"
+    cur="$(iw dev "$dev" info 2>/dev/null | sed -n 's/^[[:space:]]*ssid //p' | head -n 1)"
+    if [ "$state" = connected ] && { [ -z "$ssid" ] || [ "$cur" = "$ssid" ]; }; then
+      return 0
+    fi
+    if [ "$state" = connected ] && [ -n "$cur" ] && [ -n "$ssid" ] && [ "$cur" != "$ssid" ] && [ "$tries" -lt 2 ]; then
+      # NM picked a different saved network; go back to the original SSID.
+      tries=$((tries + 1))
+      echo "Wi-Fi returned on '$cur'; reconnecting to '$ssid'..." >&2
+      nmcli device disconnect "$dev" >/dev/null 2>&1 || true
+      sleep 0.2
+      continue
+    fi
+    if [ "$state" = disconnected ] && [ "$tries" -lt 3 ]; then
+      tries=$((tries + 1))
+      echo "Reconnecting Wi-Fi to ${ssid:-$conn} right after the driver reload..." >&2
+      if [ -n "$conn" ]; then
+        timeout 10 nmcli connection up "$conn" ifname "$dev" >/dev/null 2>&1 || true
+      else
+        timeout 10 nmcli device connect "$dev" >/dev/null 2>&1 || true
+      fi
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
 cmd_mcc() {
   case "${1:-status}" in
     status)
@@ -300,9 +336,20 @@ cmd_mcc() {
       fi
       ;;
     on)
+      local dev conn ssid
+      dev="$(wifi_dev)"
+      conn=""; ssid=""
+      if [ -n "$dev" ] && nmcli -t -f DEVICE,STATE device 2>/dev/null | grep -qx "$dev:connected"; then
+        conn="$(nmcli -g GENERAL.CONNECTION device show "$dev" 2>/dev/null)"
+        ssid="$(iw dev "$dev" info 2>/dev/null | sed -n 's/^[[:space:]]*ssid //p' | head -n 1)"
+      fi
       ensure_firmware
       write_priv_helper
       priv "$PRIV" "$STATE_DIR" mcc-on || die "Could not enable 2-channel mode (see $STATE_DIR/priv.log)."
+      if [ -n "$dev" ] && [ -n "$ssid" ]; then
+        reconnect_client "$dev" "$conn" "$ssid" \
+          || echo "Warning: Wi-Fi has not reconnected yet (check: nmcli device status)." >&2
+      fi
       echo on
       ;;
     off)
@@ -389,6 +436,8 @@ cmd_up() {
   fi
 
   local dev ap_dev chan band; dev="$(wifi_dev)"; band="$(cur_band)"
+  # Right after a driver reload the interface may not exist for a moment.
+  for i in $(seq 1 50); do [ -n "$dev" ] && break; sleep 0.1; dev="$(wifi_dev)"; done
   [ -n "$dev" ] || up_fail "No Wi-Fi adapter found."
   ap_dev="$dev"; [ "$band" = a ] && chan=36 || chan=6
 
@@ -405,32 +454,20 @@ cmd_up() {
       # stock firmware 0.29.29.5 does not expose. Switching to the newer
       # firmware needs one module reload per boot (Wi-Fi drops briefly).
       have wpa_cli || up_fail "'wpa_cli' is needed for two-band mode (sudo apt install wpasupplicant)."
-      local orig_ssid now_ssid
+      local orig_ssid orig_conn
       orig_ssid="$(iw dev "$dev" info 2>/dev/null | sed -n 's/^[[:space:]]*ssid //p' | head -n 1)"
+      orig_conn="$(nmcli -g GENERAL.CONNECTION device show "$dev" 2>/dev/null)"
       ensure_firmware
       if ! iw list 2>/dev/null | grep -q '#channels <= 2'; then
         echo "Enabling 2-channel mode once (Wi-Fi will drop briefly)..." >&2
         write_priv_helper
         priv "$PRIV" "$STATE_DIR" mcc-on \
           || up_fail "Could not enable 2-channel mode (see $STATE_DIR/priv.log)."
-        # Wait for NetworkManager's association, not just for the interface to
-        # reappear: the channel is absent until it associates, and treating
-        # that as 2.4 GHz made `up` fail with a misleading error.
-        for i in $(seq 1 200); do
-          iw dev "$dev" info 2>/dev/null | grep -q 'channel' && break
-          sleep 0.1
-        done
-        now_ssid="$(iw dev "$dev" info 2>/dev/null | sed -n 's/^[[:space:]]*ssid //p' | head -n 1)"
-        if [ -n "$orig_ssid" ] && [ "$now_ssid" != "$orig_ssid" ]; then
-          echo "Restoring Wi-Fi to $orig_ssid after the reload..." >&2
-          nmcli device wifi connect "$orig_ssid" ifname "$dev" >/dev/null 2>&1 || true
-          for i in $(seq 1 100); do
-            iw dev "$dev" info 2>/dev/null | grep -q 'channel' && break
-            sleep 0.1
-          done
-        fi
-        iw dev "$dev" info 2>/dev/null | grep -q 'channel' || \
-          up_fail "Wi-Fi did not reconnect after the reload (see $STATE_DIR/priv.log)."
+        # Reconnect immediately with the connection that was active before the
+        # reload. The old code waited ~20 s and then sent a second `wifi
+        # connect` while NM was associating, which cut the link again.
+        reconnect_client "$dev" "$orig_conn" "$orig_ssid" \
+          || up_fail "Wi-Fi did not reconnect after the reload (check: nmcli device status)."
         cinfo="$(iw dev "$dev" info | awk '/channel/{gsub(/\(/,"",$3); print $2, $3}')"
         freq="${cinfo##* }"; sta_band=bg; [ "$freq" -ge 3000 ] 2>/dev/null && sta_band=a
       fi
