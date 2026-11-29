@@ -12,9 +12,12 @@ native Wi-Fi tile:
 - Tap to turn the hotspot on/off, from the same Quick Settings menu as Wi-Fi.
 - A settings page to change **SSID, password, band** (2.4/5 GHz).
 - **Wi-Fi and hotspot are managed separately**: the user can turn on either one, or both.
-- Another project (a stashed ESP32 "tinyTV" streamer) calls `hotspotctl` to run a hotspot with a specific
-  SSID/password/band and then **put the user's original SSID/password/band back**.
-  Keep the CLI contract in §5 stable.
+- Another project (an ESP32 "tinyTV" streamer, maintained by the owner on the **Windows** machine) calls
+  `hotspotctl` to run a hotspot with a specific SSID/password/band and then **put the user's original
+  SSID/password/band back**. Keep the CLI contract in §5 stable.
+- Scope of this Linux machine: **only this hotspot-tile project** lives in `~/Documents/VScode project/hotspot-tile`
+  (with `~/.local/bin/hotspotctl` symlinked here). `~/Documents/tv` is only a scratch copy of the Linux
+  streamer script that the owner will update on Windows; do not treat it as part of this project.
 
 Hard requirement from the owner (they were burned by a persistent Windows virtual-display driver that hijacked
 their real screen after reboot): **nothing may persist across reboot in a way that can surprise them.**

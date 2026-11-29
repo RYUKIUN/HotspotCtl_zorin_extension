@@ -1,7 +1,9 @@
 # hotspot-tile
 
 ปุ่ม Wi-Fi Hotspot ใน Quick Settings ของ GNOME Shell 46 (Zorin OS 18) + คำสั่ง `hotspotctl`
-เป็นโปรเจกต์อิสระ ไม่เกี่ยวกับ S3-tinyTV (tinytv แค่เรียก `hotspotctl` ถ้าติดตั้งไว้)
+เป็นโปรเจกต์อิสระ ไม่เกี่ยวกับ S3-tinyTV (tinytv อยู่ฝั่ง Windows แค่เรียก `hotspotctl` ถ้าติดตั้งไว้)
+เครื่อง Linux นี้เก็บแค่โปรเจกต์นี้ (`~/Documents/VScode project/hotspot-tile` + symlink `~/.local/bin/hotspotctl`);
+`~/Documents/tv` เป็นแค่ working copy ของสคริปต์ streamer ที่จะไปอัปเดตฝั่ง Windows ไม่ใช่ส่วนของโปรเจกต์นี้
 
 ## ติดตั้ง (ระดับ user ไม่ใช้ sudo)
 ```bash
