@@ -8,7 +8,6 @@ Normally a laptop with a Realtek RTL8852BE (`rtw89`) can run a hotspot and a Wi-
 
 It is a standalone project. It was originally built because [S3-tinyTV](https://github.com/RYUKIUN/S3-tinyTV) (an ESP32-S3 wireless extended monitor) needs a 2.4 GHz network that the PC can host while staying online on 5 GHz, and tinyTV can call `hotspotctl` for that. Nothing here depends on tinyTV, and you can use it for anything that needs a hotspot.
 
-**Keywords:** RTL8852BE, rtw89, P2P-GO, concurrent STA+AP, MCC, NetworkManager, hostapd
 
 ---
 
