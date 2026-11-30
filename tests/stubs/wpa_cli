@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+S="${STUB_DIR:?}"
+shift 4   # -p <path> -i <dev>
+echo "wpa_cli $*" >> "$S/calls.log"
+case "$1" in
+    add_network) echo 0 ;;
+    p2p_group_add) touch "$S/go"; echo OK ;;
+    p2p_group_remove) rm -f "$S/go"; echo OK ;;
+    *) echo OK ;;
+esac
+exit 0

@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# daemon stub: records its config, "daemonizes" as a sleep and writes a pid file
+S="${STUB_DIR:?}"
+name="$(basename "$0")"
+echo "$name $*" >> "$S/calls.log"
+pidfile=""; conf=""
+for a in "$@"; do
+    case "$a" in
+        --pid-file=*) pidfile="${a#--pid-file=}";;
+        --conf-file=*) conf="${a#--conf-file=}";;
+    esac
+done
+prev=""
+for a in "$@"; do [ "$prev" = -P ] && pidfile="$a"; prev="$a"; done
+[ "$name" = hostapd ] && conf="${*: -1}"
+if [ "$name" = dnsmasq ] && [ "${STUB_DNSMASQ_FAIL:-0}" = 1 ]; then echo "dnsmasq: failed (stub)" >&2; exit 2; fi
+if [ "$name" = hostapd ] && [ "${STUB_HOSTAPD_FAIL_TUNED:-0}" = 1 ] && grep -q ieee80211n "$conf"; then
+    echo "Configuration file: invalid (stub)" >&2; exit 1
+fi
+[ -n "$conf" ] && cp "$conf" "$S/$name.conf.last"
+sleep 4321 >/dev/null 2>&1 </dev/null &
+[ -n "$pidfile" ] && echo $! > "$pidfile"
+[ "$name" = hostapd ] && touch "$S/apup"
+exit 0

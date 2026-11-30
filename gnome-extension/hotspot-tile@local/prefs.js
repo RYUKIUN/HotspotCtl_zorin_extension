@@ -28,7 +28,7 @@ export default class HotspotPrefs extends ExtensionPreferences {
         page.add(group);
 
         const ssid = new Adw.EntryRow({title: 'Network name (SSID)', text: ctlSync(['get', 'ssid'])});
-        const psk = new Adw.PasswordEntryRow({title: 'Password (8+ characters)', text: ctlSync(['get', 'psk'])});
+        const psk = new Adw.PasswordEntryRow({title: 'Password (8-63 characters)', text: ctlSync(['get', 'psk'])});
         const band = new Adw.ComboRow({title: 'Band', model: Gtk.StringList.new(['2.4 GHz', '5 GHz'])});
         band.selected = ctlSync(['get', 'band']) === 'a' ? 1 : 0;
         group.add(ssid);
@@ -43,8 +43,13 @@ export default class HotspotPrefs extends ExtensionPreferences {
         btn.connect('clicked', () => {
             const s = ssid.text.trim();
             const p = psk.text;
-            if (!s || p.length < 8) {
-                window.add_toast(new Adw.Toast({title: 'Need a name and a password of 8+ characters'}));
+            // Same rules as hotspotctl: SSID 1-32 bytes, password 8-63 printable ASCII.
+            if (!s || new TextEncoder().encode(s).length > 32) {
+                window.add_toast(new Adw.Toast({title: 'Network name must be 1-32 bytes'}));
+                return;
+            }
+            if (!/^[\x20-\x7e]{8,63}$/.test(p)) {
+                window.add_toast(new Adw.Toast({title: 'Password must be 8-63 printable ASCII characters'}));
                 return;
             }
             const proc = Gio.Subprocess.new(

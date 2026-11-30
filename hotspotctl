@@ -6,17 +6,32 @@
 #
 #   hotspotctl status                       -> "up" | "down"
 #   hotspotctl get ssid|psk|band            -> print a setting (band: bg = 2.4 GHz, a = 5 GHz)
-#   hotspotctl set [--ssid S] [--psk P] [--band bg|a]      permanent change
-#   hotspotctl up  [--ssid S] [--psk P] [--band bg|a]      start; the --options are a TEMPORARY
+#   hotspotctl set [--ssid S] [--psk P] [--band bg|a]   permanent change
+#   hotspotctl up  [--ssid S] [--psk P] [--band bg|a] [--channel N] [--solo]
+#                                           start; the --options are a TEMPORARY
 #                                           override: the original values are saved and put back
-#                                           by `hotspotctl down`
+#                                           by `hotspotctl down`. --channel picks the channel
+#                                           (ignored when it must follow the Wi-Fi client).
+#                                           --solo disconnects the client first: one channel,
+#                                           no time-slicing, lowest jitter.
 #   hotspotctl down                         stop, delete ttvap0 if present, put saved values back
 #   hotspotctl wifi status|up|down          client-only control; never touches the radio or hotspot
+#   hotspotctl mcc status|on|off|hash       two-channel mode; `hash` prints the cached firmware sha256
+#   hotspotctl diag                         read-only report: channels, power save, stations, load
+#
+# Modes chosen by `up`:
+#   nm       Wi-Fi client not connected     -> plain NetworkManager hotspot
+#   hostapd  client connected, same band    -> ttvap0 + hostapd + dnsmasq
+#   p2p      client connected, other band   -> Wi-Fi P2P group owner (rtw89 two-channel mode)
+#
+# Latency note: in `p2p` mode one radio time-slices between the client channel and the
+# hotspot channel, so the hotspot is periodically off-air. That is MCC, and no config
+# tweak removes it. For the steadiest latency use `up --solo` (client disconnected,
+# one channel) or keep client and hotspot on the same band. Measure with
+# tools/latency_probe.py and inspect with `hotspotctl diag`.
 #
 # If your Wi-Fi is connected on this adapter, the hotspot runs on a second virtual
-# interface (ttvap0) so both work at once. That needs driver support (check
-# `iw list | grep -A4 "valid interface combinations"`: managed + AP in one line) and
-# both must share one channel/band. Creating the interface needs root (sudo in a
+# interface (ttvap0) so both work at once. Creating it needs root (sudo in a
 # terminal, a graphical pkexec prompt otherwise). It disappears at reboot.
 # On adapters where NM/wpa_supplicant cannot grab the second interface, concurrent
 # mode uses hostapd + dnsmasq directly (hostapd package required, service masked).
@@ -25,29 +40,45 @@
 # 2-channel MCC combination. It is hidden by the stock firmware (0.29.29.5 is just
 # below the BEACON_FILTER threshold). `up` copies the newer firmware into XDG
 # state once, sets /sys/module/firmware_class/parameters/path and reloads rtw89 —
-# Wi-Fi drops briefly, once per boot — then starts a P2P-GO on the other band with
-# the requested SSID/password. `mcc status|on|off` is for checking/undoing that.
+# Wi-Fi drops briefly, once per boot — then starts a P2P-GO on the other band.
 #
+# Privileged steps go through ONE generated helper script at the same path as
+# before (so the existing polkit rule keeps working). Its arguments, including the
+# password, are passed in a 0600 file instead of the sudo/pkexec command line.
 # Nothing here survives reboot as a system change: autoconnect is forced to "no",
 # the /sys firmware path is cleared by reboot, and the virtual interfaces vanish.
-# The only extra file is the firmware copy under XDG state (remove it with the
-# firmware file itself if you want a completely clean state).
 
 set -uo pipefail
+
+# Test hooks are honoured only with HOTSPOTCTL_TESTING=1: a stray environment
+# variable can never steer what root touches on a real machine.
+if [ "${HOTSPOTCTL_TESTING:-0}" != 1 ]; then
+  unset HOTSPOTCTL_ELEVATE HOTSPOTCTL_TEST_BINDIR HOTSPOTCTL_TEST_FWPATH HOTSPOTCTL_LOCK_WAIT HOTSPOTCTL_FW_URL
+fi
 
 CON="${HOTSPOT_CON:-Hotspot}"
 AP_IF="ttvap0"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/hotspotctl"
 ORIG="$STATE_DIR/original"
 MODE="$STATE_DIR/mode"
+LOCK="$STATE_DIR/lock"
 HP_CONF="$STATE_DIR/hostapd.conf"
 DM_CONF="$STATE_DIR/dnsmasq.conf"
 HP_PID="$STATE_DIR/hostapd.pid"
 DM_PID="$STATE_DIR/dnsmasq.pid"
 PRIV="$STATE_DIR/priv"
+ARGS="$STATE_DIR/priv.args"
 GO_IF="$STATE_DIR/goif"          # P2P-GO interface name (dynamic: p2p-<dev>-N)
 GO_NET="$STATE_DIR/gonet"        # wpa_supplicant network id used for the GO
 FW_DIR="$STATE_DIR/firmware"     # newer rtw89 firmware, enabled per session only
+FW_FILE="$FW_DIR/rtw89/rtw8852b_fw-1.bin"
+FW_URL="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw89/rtw8852b_fw-1.bin"
+[ "${HOTSPOTCTL_TESTING:-0}" != 1 ] || FW_URL="${HOTSPOTCTL_FW_URL:-$FW_URL}"
+# Pin the known-good firmware: `hotspotctl mcc hash` prints the value for the file you
+# already tested. When set, a download or a load that does not match is refused.
+FW_SHA256="${HOTSPOTCTL_FW_SHA256:-}"; FW_SHA256="${FW_SHA256,,}"
+
+SKIP_RESTORE=0
 
 die()  { echo "$*" >&2; exit 1; }
 # Used after a temporary override has been saved: never leave the user's
@@ -55,29 +86,110 @@ die()  { echo "$*" >&2; exit 1; }
 up_fail() { restore_orig; die "$@"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 need_nm() { have nmcli || die "NetworkManager (nmcli) not found."; }
-priv() { if [ -t 0 ] || [ -t 1 ]; then sudo "$@"; else pkexec "$@"; fi; }
+valid_ssid() { local LC_ALL=C s="$1"; [ "${#s}" -ge 1 ] && [ "${#s}" -le 32 ] && [[ $s != *[[:cntrl:]]* ]]; }
+valid_psk()  { local LC_ALL=C p="$1"; [ "${#p}" -ge 8 ] && [ "${#p}" -le 63 ] && [[ $p =~ ^[[:print:]]+$ ]]; }
 
-# One privileged helper so a whole start/stop needs only one graphical prompt.
-# It lives in XDG state, is rewritten on every call, and leaves nothing at boot.
-write_priv_helper() {
-  cat > "$PRIV" <<'EOS'
-#!/bin/bash
+usage() {
+  cat <<'EOF'
+hotspotctl status                           "up" | "down"
+hotspotctl get ssid|psk|band                print a setting (band: bg = 2.4 GHz, a = 5 GHz)
+hotspotctl set [--ssid S] [--psk P] [--band bg|a]
+                                            permanent change
+hotspotctl up  [--ssid S] [--psk P] [--band bg|a] [--channel N] [--solo]
+                                            start; --ssid/--psk/--band are a TEMPORARY override
+                                            restored by down. --channel picks the channel
+                                            (ignored when it must follow the Wi-Fi client).
+                                            --solo disconnects the client first: one channel,
+                                            no time-slicing, lowest jitter.
+hotspotctl down                             stop, remove ttvap0, restore saved values
+hotspotctl wifi status|up|down              Wi-Fi client only; never touches the radio
+hotspotctl mcc status|on|off|hash           two-channel mode; hash prints the firmware sha256
+hotspotctl diag                             channels, power save, station stats, channel load
+EOF
+}
+
+# --------------------------------------------------------------- privileged helper
+
+# One privileged helper script, rewritten on every call. The script itself has no
+# secrets: action arguments are read from a 0600 file, so nothing sensitive appears
+# in the sudo/pkexec command line. Test overrides are baked in only with
+# HOTSPOTCTL_TESTING=1; production always uses the fixed paths below.
+helper_text() {
+  printf '#!/bin/bash\n'
+  printf 'HS_TEST=%q\nHS_UID=%q\nHS_BINDIR=%q\nHS_FWPATH=%q\n' \
+    "${HOTSPOTCTL_TESTING:-0}" "$(id -u)" "${HOTSPOTCTL_TEST_BINDIR:-}" \
+    "${HOTSPOTCTL_TEST_FWPATH:-/sys/module/firmware_class/parameters/path}"
+  cat <<'EOS'
 set -u
-STATE_DIR="$1"; ACTION="$2"; AP_IF=ttvap0
-LOG="$STATE_DIR/priv.log"; : > "$LOG"; exec 2>> "$LOG"
+STATE_DIR="${1:-}"; ACTION="${2:-}"
+[ -n "$STATE_DIR" ] || { echo "no state dir" >&2; exit 1; }
+LOG="$STATE_DIR/priv.log"; : > "$LOG"; exec 2>>"$LOG"
 chmod 644 "$LOG" 2>/dev/null || true
-echo "--- $(date +%T) action=$2" >&2
-IP=/usr/sbin/ip; IW=/usr/sbin/iw; NMCLI=/usr/bin/nmcli; WCLI=/usr/sbin/wpa_cli
-HP=/usr/sbin/hostapd; DM=/usr/sbin/dnsmasq
-cleanup() {
-  # A previous run may have left hostapd/dnsmasq holding the interface even
-  # though their pid files are gone or stale. Stop those first, otherwise
-  # deleting/adding the interface fails with "Device or resource busy".
-  [ -f "$STATE_DIR/hostapd.pid" ] && kill "$(cat "$STATE_DIR/hostapd.pid")" 2>/dev/null || true
-  [ -f "$STATE_DIR/dnsmasq.pid" ] && kill "$(cat "$STATE_DIR/dnsmasq.pid")" 2>/dev/null || true
-  pkill -f "$STATE_DIR/hostapd.conf" 2>/dev/null || true
-  pkill -f "$STATE_DIR/dnsmasq.conf" 2>/dev/null || true
-  for i in $(seq 1 15); do
+echo "--- $(date +%T) action=$ACTION" >&2
+
+AP_IF=ttvap0
+HP_CONF="$STATE_DIR/hostapd.conf"
+DM_CONF="$STATE_DIR/dnsmasq.conf"
+HP_PID="$STATE_DIR/hostapd.pid"
+DM_PID="$STATE_DIR/dnsmasq.pid"
+GO_IF="$STATE_DIR/goif"
+GO_NET="$STATE_DIR/gonet"
+if [ "$HS_TEST" = 1 ]; then
+  [ -n "$HS_BINDIR" ] && PATH="$HS_BINDIR:$PATH"
+  IP=ip; IW=iw; NMCLI=nmcli; WCLI=wpa_cli; HP=hostapd; DM=dnsmasq; MODPROBE=modprobe
+else
+  IP=/usr/sbin/ip; IW=/usr/sbin/iw; NMCLI=/usr/bin/nmcli; WCLI=/usr/sbin/wpa_cli
+  HP=/usr/sbin/hostapd; DM=/usr/sbin/dnsmasq; MODPROBE=/usr/sbin/modprobe
+fi
+FWPATH="$HS_FWPATH"
+ARGS="$STATE_DIR/priv.args"
+[ -f "$ARGS" ] || { echo "missing arguments file" >&2; exit 1; }
+mapfile -t A < "$ARGS" || { echo "cannot read arguments" >&2; exit 1; }
+
+herr() { echo "$*" >&2; exit 1; }
+hexof() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }
+check_dev() { [[ $1 =~ ^[A-Za-z0-9_.-]{1,15}$ ]] || herr "bad interface name"; }
+check_cred() { # ssid psk: re-validated here; configs are generated from them
+  local LC_ALL=C
+  [ "${#1}" -ge 1 ] && [ "${#1}" -le 32 ] && [[ $1 != *[[:cntrl:]]* ]] || herr "bad ssid"
+  [ "${#2}" -ge 8 ] && [ "${#2}" -le 63 ] && [[ $2 =~ ^[[:print:]]+$ ]] || herr "bad passphrase"
+}
+
+# Keep the PC's own Wi-Fi client awake while it shares the radio with the hotspot.
+# The previous setting is saved and restored on `down` (runtime only).
+ps_off() {
+  local dev="$1" cur
+  [ -n "$dev" ] || return 0
+  cur="$("$IW" dev "$dev" get power_save 2>/dev/null | awk '/Power save/{print $3}')"
+  [ -n "$cur" ] && [ ! -f "$STATE_DIR/ps.$dev" ] && printf '%s' "$cur" > "$STATE_DIR/ps.$dev"
+  if "$IW" dev "$dev" set power_save off 2>/dev/null; then
+    echo "perf: power_save off on $dev (was ${cur:-?})" >&2
+  fi
+  return 0
+}
+ps_restore() {
+  local dev="$1"
+  [ -n "$dev" ] && [ -f "$STATE_DIR/ps.$dev" ] || return 0
+  "$IW" dev "$dev" set power_save "$(cat "$STATE_DIR/ps.$dev")" 2>/dev/null || true
+  rm -f "$STATE_DIR/ps.$dev"
+}
+
+# Kill only the pid in a pid file if it still is the expected daemon (pids get reused).
+kill_pidfile() {
+  local pid; pid="$(cat "$1" 2>/dev/null)" || return 0
+  [[ $pid =~ ^[0-9]+$ ]] || return 0
+  [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = "$2" ] && kill "$pid" 2>/dev/null
+  return 0
+}
+stop_dnsmasq() {
+  kill_pidfile "$DM_PID" dnsmasq
+  pkill -f "$DM_CONF" 2>/dev/null || true
+}
+cleanup_ap() {
+  kill_pidfile "$HP_PID" hostapd
+  stop_dnsmasq
+  pkill -f "$HP_CONF" 2>/dev/null || true
+  for _ in $(seq 1 15); do
     "$IW" dev "$AP_IF" info >/dev/null 2>&1 || break
     "$IW" dev "$AP_IF" del 2>/dev/null && break
     sleep 0.2
@@ -88,150 +200,301 @@ cleanup() {
   fi
   return 0
 }
-case "$ACTION" in
-  mcc-off)
-    echo "step: reset firmware path" >&2
-    # An empty write is ignored by sysfs; a newline trims to an empty path.
-    printf '\n' > /sys/module/firmware_class/parameters/path || exit 1
-    ;;
-  mcc-on)
-    # Non-persistent: /sys/module/firmware_class/parameters/path is lost on
-    # reboot. Only the copied firmware file stays in XDG state (see mcc off).
-    FWDIR="$STATE_DIR/firmware"
-    [ -f "$FWDIR/rtw89/rtw8852b_fw-1.bin" ] || { echo "missing newer firmware: $FWDIR/rtw89/rtw8852b_fw-1.bin" >&2; exit 1; }
-    echo "step: firmware path" >&2
-    printf '%s\n' "$FWDIR" > /sys/module/firmware_class/parameters/path || exit 1
-    echo "step: reload rtw89 (Wi-Fi drops briefly)" >&2
-    modprobe -r rtw89_8852be rtw89_8852b rtw89_8852b_common rtw89_pci rtw89_core 2>/dev/null || true
-    modprobe rtw89_8852be || { echo "could not reload rtw89_8852be" >&2; exit 1; }
-    ;;
-  p2p-start)
-    DEV="$3"; FREQ="$4"; SSID="$5"; PSK="$6"
-    echo "step: p2p cleanup" >&2
-    [ -f "$STATE_DIR/dnsmasq.pid" ] && kill "$(cat "$STATE_DIR/dnsmasq.pid")" 2>/dev/null || true
-    pkill -f "$STATE_DIR/dnsmasq.conf" 2>/dev/null || true
-    for i in $(seq 1 15); do
-      OLDS="$(ip -o link show | awk -F: -v d="$DEV" '$2 ~ " p2p-"d"-" {gsub(/^ +/,"",$2); print $2}')"
-      [ -z "$OLDS" ] && break
-      for old in $OLDS; do
-        "$WCLI" -p /run/wpa_supplicant -i "$DEV" p2p_group_remove "$old" >/dev/null 2>&1 || true
-        "$IW" dev "$old" del >/dev/null 2>&1 || true
-      done
-      sleep 0.2
-    done
-    echo "step: wpa_supplicant network" >&2
-    ID="$("$WCLI" -p /run/wpa_supplicant -i "$DEV" add_network | tail -n 1)"
-    [ -n "$ID" ] || exit 1
-    "$WCLI" -p /run/wpa_supplicant -i "$DEV" set_network "$ID" ssid "\"$SSID\"" >/dev/null || exit 1
-    "$WCLI" -p /run/wpa_supplicant -i "$DEV" set_network "$ID" psk "\"$PSK\"" >/dev/null || exit 1
-    "$WCLI" -p /run/wpa_supplicant -i "$DEV" set_network "$ID" key_mgmt WPA-PSK >/dev/null || exit 1
-    "$WCLI" -p /run/wpa_supplicant -i "$DEV" set_network "$ID" mode 3 >/dev/null || exit 1
-    "$WCLI" -p /run/wpa_supplicant -i "$DEV" set_network "$ID" disabled 2 >/dev/null || exit 1
-    echo "step: p2p_group_add freq=$FREQ" >&2
-    "$WCLI" -p /run/wpa_supplicant -i "$DEV" p2p_group_add persistent="$ID" freq="$FREQ" >/dev/null || { echo "p2p_group_add failed" >&2; exit 1; }
-    GO=""
-    for i in $(seq 1 50); do
-      GO="$(ip -o link show | awk -F: -v d="$DEV" '$2 ~ " p2p-"d"-" {gsub(/^ +/,"",$2); print $2; exit}')"
-      [ -n "$GO" ] && "$IW" dev "$GO" info 2>/dev/null | grep -q 'type P2P-GO' && break
-      GO=""; sleep 0.2
-    done
-    [ -n "$GO" ] || { echo "P2P-GO interface did not appear" >&2; exit 1; }
-    printf '%s' "$GO" > "$STATE_DIR/goif"; chmod 644 "$STATE_DIR/goif"
-    printf '%s' "$ID" > "$STATE_DIR/gonet"; chmod 644 "$STATE_DIR/gonet"
-    echo "step: ip addr on $GO" >&2
-    "$IP" addr flush dev "$GO" 2>/dev/null || true
-    for i in $(seq 1 15); do "$IP" addr add 10.42.0.1/24 dev "$GO" && break; sleep 0.2; done
-    "$IP" -o addr show dev "$GO" 2>/dev/null | grep -q '10\.42\.0\.1/24' || { echo "could not address $GO" >&2; exit 1; }
-    cat > "$STATE_DIR/dnsmasq.conf" <<EOF2
-interface=$GO
+reload_rtw89() {
+  echo "step: reload rtw89 (Wi-Fi drops briefly)" >&2
+  "$MODPROBE" -r rtw89_8852be rtw89_8852b rtw89_8852b_common rtw89_pci rtw89_core 2>/dev/null || true
+  if ! "$MODPROBE" rtw89_8852be; then
+    printf '\n' > "$FWPATH" 2>/dev/null || true   # do not leave the override behind
+    "$MODPROBE" rtw89_8852be 2>/dev/null || true
+    herr "could not reload rtw89_8852be"
+  fi
+}
+
+write_dnsmasq_conf() { # iface
+  umask 077
+  cat > "$DM_CONF" <<EOF2
+interface=$1
 bind-interfaces
 listen-address=10.42.0.1
 dhcp-range=10.42.0.2,10.42.0.30,255.255.255.0,12h
 no-resolv
 no-hosts
 EOF2
-    chmod 600 "$STATE_DIR/dnsmasq.conf"
+  chmod 600 "$DM_CONF"
+}
+# tuned = HT + WMM + DTIM 1 (+ OFDM-only rates on 2.4 GHz); minimal = the old config.
+write_hostapd_conf() { # tuned|minimal hwmode channel ssid psk
+  local kind="$1" hwm="$2" chan="$3" ssid="$4" psk="$5"
+  umask 077
+  cat > "$HP_CONF.new" <<EOF2
+interface=$AP_IF
+driver=nl80211
+ssid2=$(hexof "$ssid")
+hw_mode=$hwm
+channel=$chan
+auth_algs=1
+wpa=2
+wpa_passphrase=$psk
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+EOF2
+  if [ "$kind" = tuned ]; then
+    {
+      echo "ieee80211n=1"
+      echo "wmm_enabled=1"
+      echo "beacon_int=100"
+      echo "dtim_period=1"
+      if [ "$hwm" = g ]; then
+        echo "supported_rates=60 90 120 180 240 360 480 540"
+        echo "basic_rates=60 120 240"
+      fi
+    } >> "$HP_CONF.new"
+  fi
+  mv -f "$HP_CONF.new" "$HP_CONF"
+  chmod 600 "$HP_CONF"
+}
+make_ap_if() { # phy mac
+  echo "step: create $AP_IF" >&2
+  for _ in $(seq 1 15); do
+    "$IW" phy "$1" interface add "$AP_IF" type __ap ${2:+addr "$2"} && break
+    sleep 0.2
+  done
+  "$IW" dev "$AP_IF" info >/dev/null 2>&1 || { echo "could not create $AP_IF (see iw errors above)" >&2; return 1; }
+  sleep 0.5
+  echo "step: unmanage in NM" >&2
+  for _ in $(seq 1 10); do
+    "$NMCLI" device set "$AP_IF" managed no >/dev/null 2>&1 && break
+    sleep 0.2
+  done
+  echo "step: ip addr" >&2
+  "$IP" addr flush dev "$AP_IF" 2>/dev/null || true
+  for _ in $(seq 1 15); do
+    "$IP" addr add 10.42.0.1/24 dev "$AP_IF" && break
+    sleep 0.2
+  done
+  "$IP" -o addr show dev "$AP_IF" 2>/dev/null | grep -q '10\.42\.0\.1/24' || { echo "could not add address" >&2; return 1; }
+}
+# hostapd itself switches the interface to AP mode and brings it UP. Doing
+# `ip link set up` first fails with EBUSY: the driver allows only one managed
+# interface, and the Wi-Fi client is already a managed one.
+start_hostapd() {
+  echo "step: hostapd" >&2
+  rm -f "$HP_PID" "$DM_PID"
+  : > "$STATE_DIR/hostapd.log"
+  "$HP" -B -P "$HP_PID" "$HP_CONF" >> "$STATE_DIR/hostapd.log" 2>&1 || {
+    echo "hostapd failed:" >&2; tail -n 20 "$STATE_DIR/hostapd.log" >&2; return 1; }
+  for _ in $(seq 1 20); do
+    [ -f "$HP_PID" ] && ps -p "$(cat "$HP_PID")" >/dev/null 2>&1 && break
+    sleep 0.1
+  done
+  if ! ps -p "$(cat "$HP_PID" 2>/dev/null || echo 0)" >/dev/null 2>&1; then
+    echo "hostapd exited:" >&2; tail -n 20 "$STATE_DIR/hostapd.log" >&2; return 1
+  fi
+  "$IP" -o link show dev "$AP_IF" 2>/dev/null | grep -q 'UP' || { echo "interface not up after hostapd" >&2; return 1; }
+  return 0
+}
+start_dnsmasq() {
+  "$DM" --conf-file="$DM_CONF" --pid-file="$DM_PID" --log-facility="$STATE_DIR/dnsmasq.log" || {
+    echo "dnsmasq failed:" >&2; tail -n 20 "$STATE_DIR/dnsmasq.log" >&2; return 1; }
+}
+
+case "$ACTION" in
+  mcc-on)
+    # A1 = firmware file, A2 = pinned sha256 (may be empty). Copy it into a
+    # root-owned directory first, so what is checked is exactly what is loaded.
+    SRC="${A[0]-}"; PIN="${A[1]-}"
+    [ -f "$SRC" ] || herr "missing firmware: $SRC"
+    exec 8<"$SRC" || herr "cannot open firmware"
+    [ -f /dev/fd/8 ] && [ "$(stat -L -c %u /dev/fd/8)" = "$HS_UID" ] || herr "firmware must be a regular file owned by you"
+    FWROOT="$STATE_DIR/fw"
+    rm -rf "$FWROOT"; install -d -m 755 "$FWROOT/rtw89" || herr "cannot create firmware directory"
+    install -m 644 /dev/fd/8 "$FWROOT/rtw89/rtw8852b_fw-1.bin" || herr "could not copy firmware"
+    exec 8<&-
+    sum="$(sha256sum "$FWROOT/rtw89/rtw8852b_fw-1.bin" | awk '{print $1}')"
+    echo "firmware sha256=$sum" >&2
+    printf '%s\n' "$sum" > "$STATE_DIR/fw.sha256"
+    if [ -n "$PIN" ] && [ "$PIN" != "$sum" ]; then
+      rm -rf "$FWROOT"; herr "firmware sha256 does not match the pinned value"
+    fi
+    echo "step: firmware path" >&2
+    printf '%s\n' "$FWROOT" > "$FWPATH" || exit 1
+    reload_rtw89
+    ;;
+  mcc-off)
+    echo "step: reset firmware path" >&2
+    # An empty write is ignored by sysfs; a newline trims to an empty path.
+    printf '\n' > "$FWPATH" || exit 1
+    reload_rtw89            # without a reload the newer firmware would stay active
+    rm -rf "$STATE_DIR/fw"
+    ;;
+  p2p-start)
+    # A1=dev A2=freq(MHz) A3=ssid A4=psk
+    DEV="${A[0]-}"; FREQ="${A[1]-}"; SSID="${A[2]-}"; PSK="${A[3]-}"
+    check_dev "$DEV"; [[ $FREQ =~ ^[0-9]{4}$ ]] || herr "bad frequency"; check_cred "$SSID" "$PSK"
+    wcli() { "$WCLI" -p /run/wpa_supplicant -i "$DEV" "$@"; }
+    echo "step: p2p cleanup" >&2
+    stop_dnsmasq
+    for _ in $(seq 1 15); do
+      OLDS="$("$IP" -o link show | awk -F: -v d="$DEV" '$2 ~ " p2p-"d"-" {gsub(/^ +/,"",$2); print $2}')"
+      [ -z "$OLDS" ] && break
+      for old in $OLDS; do
+        wcli p2p_group_remove "$old" >/dev/null 2>&1 || true
+        "$IW" dev "$old" del >/dev/null 2>&1 || true
+      done
+      sleep 0.2
+    done
+    echo "step: wpa_supplicant network" >&2
+    ID="$(wcli add_network | tail -n 1)"
+    [[ $ID =~ ^[0-9]+$ ]] || herr "add_network failed: $ID"
+    printf '%s' "$ID" > "$GO_NET"; chmod 644 "$GO_NET"
+    # SSID goes in as hex so any UTF-8 name works; the passphrase is quoted.
+    wcli set_network "$ID" ssid "$(hexof "$SSID")" >/dev/null || exit 1
+    wcli set_network "$ID" psk "\"$PSK\"" >/dev/null || exit 1
+    wcli set_network "$ID" key_mgmt WPA-PSK >/dev/null || exit 1
+    wcli set_network "$ID" mode 3 >/dev/null || exit 1
+    wcli set_network "$ID" disabled 2 >/dev/null || exit 1
+    # Best effort: DTIM 1 so a client in power save wakes at every beacon.
+    echo "perf: dtim_period=1 -> $(wcli set_network "$ID" dtim_period 1 2>&1 | tail -n 1)" >&2
+    echo "step: p2p_group_add freq=$FREQ" >&2
+    wcli p2p_group_add persistent="$ID" freq="$FREQ" >/dev/null || { echo "p2p_group_add failed" >&2; exit 1; }
+    GO=""
+    for _ in $(seq 1 50); do
+      GO="$("$IP" -o link show | awk -F: -v d="$DEV" '$2 ~ " p2p-"d"-" {gsub(/^ +/,"",$2); print $2; exit}')"
+      [ -n "$GO" ] && "$IW" dev "$GO" info 2>/dev/null | grep -q 'type P2P-GO' && break
+      GO=""; sleep 0.2
+    done
+    [ -n "$GO" ] || herr "P2P-GO interface did not appear"
+    printf '%s' "$GO" > "$GO_IF"; chmod 644 "$GO_IF"
+    echo "step: ip addr on $GO" >&2
+    "$IP" addr flush dev "$GO" 2>/dev/null || true
+    for _ in $(seq 1 15); do "$IP" addr add 10.42.0.1/24 dev "$GO" && break; sleep 0.2; done
+    "$IP" -o addr show dev "$GO" 2>/dev/null | grep -q '10\.42\.0\.1/24' || herr "could not address $GO"
+    write_dnsmasq_conf "$GO"
     echo "step: dnsmasq" >&2
-    "$DM" --conf-file="$STATE_DIR/dnsmasq.conf" --pid-file="$STATE_DIR/dnsmasq.pid" --log-facility="$STATE_DIR/dnsmasq.log" || { echo "dnsmasq failed" >&2; tail -n 20 "$STATE_DIR/dnsmasq.log" >&2; exit 1; }
+    start_dnsmasq || exit 1
+    ps_off "$DEV"
     ;;
   p2p-stop)
-    WCLI=/usr/sbin/wpa_cli
-    GO="$(cat "$STATE_DIR/goif" 2>/dev/null || true)"
-    ID="$(cat "$STATE_DIR/gonet" 2>/dev/null || true)"
-    DEV="${3:-wlp4s0}"
-    [ -f "$STATE_DIR/dnsmasq.pid" ] && kill "$(cat "$STATE_DIR/dnsmasq.pid")" 2>/dev/null || true
-    pkill -f "$STATE_DIR/dnsmasq.conf" 2>/dev/null || true
+    # A1=dev (may be empty: then derived from the group interface name)
+    DEV="${A[0]-}"
+    GO="$(cat "$GO_IF" 2>/dev/null || true)"
+    ID="$(cat "$GO_NET" 2>/dev/null || true)"
+    if [ -z "$DEV" ] && [[ $GO =~ ^p2p-(.+)-[0-9]+$ ]]; then DEV="${BASH_REMATCH[1]}"; fi
+    [ -n "$DEV" ] && check_dev "$DEV"
+    stop_dnsmasq
+    if [ -z "$GO" ] && [ -n "$DEV" ]; then   # start failed before the interface was recorded
+      GO="$("$IP" -o link show | awk -F: -v d="$DEV" '$2 ~ " p2p-"d"-" {gsub(/^ +/,"",$2); print $2; exit}')"
+    fi
     if [ -n "$GO" ]; then
-      "$WCLI" -p /run/wpa_supplicant -i "$DEV" p2p_group_remove "$GO" >/dev/null 2>&1 || true
-      for i in $(seq 1 15); do
+      [ -n "$DEV" ] && "$WCLI" -p /run/wpa_supplicant -i "$DEV" p2p_group_remove "$GO" >/dev/null 2>&1 || true
+      for _ in $(seq 1 15); do
         "$IW" dev "$GO" info >/dev/null 2>&1 || break
         "$IW" dev "$GO" del >/dev/null 2>&1 && break
         sleep 0.2
       done
     fi
-    [ -n "$ID" ] && "$WCLI" -p /run/wpa_supplicant -i "$DEV" remove_network "$ID" >/dev/null 2>&1 || true
-    rm -f "$STATE_DIR/goif" "$STATE_DIR/gonet" "$STATE_DIR/dnsmasq.pid"
+    if [ -n "$ID" ] && [ -n "$DEV" ]; then
+      "$WCLI" -p /run/wpa_supplicant -i "$DEV" remove_network "$ID" >/dev/null 2>&1 || true
+    fi
+    ps_restore "$DEV"
+    rm -f "$GO_IF" "$GO_NET" "$DM_PID"
     ;;
   start)
-    PHY="${3:-phy0}"; MAC="${4:-}"
+    # A1=phy A2=mac A3=dev A4=hwmode A5=channel A6=ssid A7=psk
+    PHY="${A[0]-}"; MAC="${A[1]-}"; DEV="${A[2]-}"; HWM="${A[3]-}"; CHAN="${A[4]-}"; SSID="${A[5]-}"; PSK="${A[6]-}"
+    [[ $PHY =~ ^phy[0-9]+$ ]] || herr "bad phy"
+    [ -z "$MAC" ] || [[ $MAC =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] || herr "bad mac"
+    check_dev "$DEV"; check_cred "$SSID" "$PSK"
+    [ "$HWM" = g ] || [ "$HWM" = a ] || herr "bad hw_mode"
+    [[ $CHAN =~ ^[0-9]{1,3}$ ]] || herr "bad channel"
     echo "step: cleanup" >&2
-    cleanup || exit 1
-    echo "step: create $AP_IF" >&2
-    for i in $(seq 1 15); do
-      "$IW" phy "$PHY" interface add "$AP_IF" type __ap ${MAC:+addr "$MAC"} && break
-      sleep 0.2
-    done
-    "$IW" dev "$AP_IF" info >/dev/null 2>&1 || { echo "could not create $AP_IF (see iw errors above)" >&2; exit 1; }
-    sleep 0.5
-    echo "step: unmanage in NM" >&2
-    for i in $(seq 1 10); do
-      "$NMCLI" device set "$AP_IF" managed no >/dev/null 2>&1 && break
-      sleep 0.2
-    done
-    echo "step: ip addr" >&2
-    "$IP" addr flush dev "$AP_IF" 2>/dev/null || true
-    for i in $(seq 1 15); do
-      "$IP" addr add 10.42.0.1/24 dev "$AP_IF" && break
-      sleep 0.2
-    done
-    "$IP" -o addr show dev "$AP_IF" 2>/dev/null | grep -q '10\.42\.0\.1/24' || { echo "could not add address" >&2; exit 1; }
-    # hostapd itself switches the interface to AP mode and brings it UP. Doing
-    # `ip link set up` first fails with EBUSY: the driver allows only one
-    # managed interface, and the Wi-Fi client is already a managed one.
-    echo "step: hostapd" >&2
-    rm -f "$STATE_DIR/hostapd.pid" "$STATE_DIR/dnsmasq.pid"
-    : > "$STATE_DIR/hostapd.log"
-    "$HP" -B -P "$STATE_DIR/hostapd.pid" "$STATE_DIR/hostapd.conf" >> "$STATE_DIR/hostapd.log" 2>&1 || {
-      echo "hostapd failed:" >&2; tail -n 20 "$STATE_DIR/hostapd.log" >&2; exit 1; }
-    for i in $(seq 1 20); do
-      [ -f "$STATE_DIR/hostapd.pid" ] && ps -p "$(cat "$STATE_DIR/hostapd.pid")" >/dev/null 2>&1 && break
-      sleep 0.1
-    done
-    if ! ps -p "$(cat "$STATE_DIR/hostapd.pid" 2>/dev/null || echo 0)" >/dev/null 2>&1; then
-      echo "hostapd exited:" >&2; tail -n 20 "$STATE_DIR/hostapd.log" >&2; exit 1
+    cleanup_ap || exit 1
+    make_ap_if "$PHY" "$MAC" || exit 1
+    write_hostapd_conf tuned "$HWM" "$CHAN" "$SSID" "$PSK"
+    write_dnsmasq_conf "$AP_IF"
+    if ! start_hostapd; then
+      echo "tuned hostapd config failed; retrying with the minimal config" >&2
+      cleanup_ap || exit 1
+      make_ap_if "$PHY" "$MAC" || exit 1
+      write_hostapd_conf minimal "$HWM" "$CHAN" "$SSID" "$PSK"
+      start_hostapd || exit 1
     fi
-    "$IP" -o link show dev "$AP_IF" 2>/dev/null | grep -q 'UP' || { echo "interface not up after hostapd" >&2; exit 1; }
     echo "step: dnsmasq" >&2
-    "$DM" --conf-file="$STATE_DIR/dnsmasq.conf" --pid-file="$STATE_DIR/dnsmasq.pid" --log-facility="$STATE_DIR/dnsmasq.log" || {
-      echo "dnsmasq failed:" >&2; tail -n 20 "$STATE_DIR/dnsmasq.log" >&2; exit 1; }
+    start_dnsmasq || exit 1
+    ps_off "$DEV"
     ;;
   stop)
-    cleanup || exit 1
+    # A1=dev (the Wi-Fi client, to restore its power-save setting)
+    DEV="${A[0]-}"
+    [ -z "$DEV" ] || check_dev "$DEV"
+    cleanup_ap || exit 1
     "$IP" addr flush dev "$AP_IF" 2>/dev/null || true
     "$IP" link set "$AP_IF" down 2>/dev/null || true
-    rm -f "$STATE_DIR/hostapd.pid" "$STATE_DIR/dnsmasq.pid"
+    rm -f "$HP_PID" "$DM_PID"
+    ps_restore "$DEV"
+    ;;
+  *)
+    herr "unknown action $ACTION"
     ;;
 esac
 EOS
+}
+
+write_priv_helper() {
+  mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR" || die "Could not create $STATE_DIR."
+  helper_text > "$PRIV" || die "Could not write the privileged helper."
   chmod 755 "$PRIV"
 }
 
-exists() { nmcli -g NAME connection show 2>/dev/null | grep -qx "$CON"; }
-active() { nmcli -t -f NAME connection show --active 2>/dev/null | grep -qx "$CON"; }
-prop()   { nmcli -s -g "$1" connection show "$CON" 2>/dev/null; }
+priv() {
+  local -a elev
+  if [ "${HOTSPOTCTL_TESTING:-0}" = 1 ] && [ -n "${HOTSPOTCTL_ELEVATE:-}" ]; then
+    elev=("$HOTSPOTCTL_ELEVATE")   # a single path; spaces in it must not be split
+  elif [ -t 0 ] || [ -t 1 ]; then elev=(sudo --)
+  else elev=(pkexec); fi
+  # fd 9 is the lock: close it, or daemons started by the helper would keep it held.
+  "${elev[@]}" "$@" 9>&-
+}
+
+# priv_run ACTION [ARG...]: credentials travel in a 0600 file, never in argv.
+priv_run() {
+  local action="$1"; shift
+  mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR" || die "Could not create $STATE_DIR."
+  if [ $# -gt 0 ]; then ( umask 077; printf '%s\n' "$@" > "$ARGS" )
+  else ( umask 077; : > "$ARGS" ); fi
+  write_priv_helper
+  local rc=0
+  priv "$PRIV" "$STATE_DIR" "$action" || rc=$?
+  rm -f "$ARGS"                       # do not leave the password on disk
+  return "$rc"
+}
+priv_log_tail() { tail -n 12 "$STATE_DIR/priv.log" 2>/dev/null | tr '\n' ' '; }
+
+# ------------------------------------------------------------------ helpers
+
+exists() { nmcli -g NAME connection show 2>/dev/null | grep -Fqx -- "$CON"; }
+active() { nmcli -t -f NAME connection show --active 2>/dev/null | grep -Fqx -- "$CON"; }
+# -e no: nmcli otherwise backslash-escapes ':' and '\' in values, which corrupts passwords.
+prop() { nmcli -e no -s -g "$1" connection show "$CON" 2>/dev/null; }
 wifi_dev() { nmcli -t -f DEVICE,TYPE device 2>/dev/null | awk -F: -v s="$AP_IF" '$2=="wifi" && $1!=s {print $1; exit}'; }
 cur_band() { local b; b="$(prop 802-11-wireless.band)"; echo "${b:-bg}"; }
 band_name() { [ "$1" = a ] && echo "5 GHz" || echo "2.4 GHz"; }
+dev_connected() { nmcli -t -f DEVICE,STATE device 2>/dev/null | grep -qx "$1:connected"; }
+dev_ssid() { iw dev "$1" info 2>/dev/null | sed -n 's/^[[:space:]]*ssid //p' | head -n 1; }
+# "channel freq" of an interface, e.g. "149 5745"
+dev_chan() { iw dev "$1" info 2>/dev/null | awk '/channel/{gsub(/\(/,"",$3); print $2, $3; exit}'; }
+mode_is() { [ -f "$MODE" ] && grep -qx "$1" "$MODE"; }
+go_alive() { [ -f "$GO_IF" ] && have iw && iw dev "$(cat "$GO_IF")" info 2>/dev/null | grep -q 'type P2P-GO'; }
+hostapd_alive() { [ -f "$HP_PID" ] && ps -p "$(cat "$HP_PID")" >/dev/null 2>&1; }
+ap_if_exists() { have iw && iw dev 2>/dev/null | grep -q "Interface $AP_IF"; }
+mcc_enabled() { have iw && iw list 2>/dev/null | grep -q '#channels <= 2'; }
+
+lock() {
+  have flock || return 0
+  mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
+  exec 9>"$LOCK"
+  flock -w "${HOTSPOTCTL_LOCK_WAIT:-120}" 9 || die "Another hotspotctl command is still running (lock: $LOCK)."
+}
 
 ensure_profile() {
   exists && return 0
@@ -244,19 +507,24 @@ ensure_profile() {
     wifi-sec.psk "$pw" || die "Could not configure profile '$CON'."
 }
 
-# parse --ssid/--psk/--band into globals
+# parse --ssid/--psk/--band/--channel/--solo into globals
 parse_opts() {
-  O_SSID=""; O_PSK=""; O_BAND=""
+  O_SSID=""; O_PSK=""; O_BAND=""; O_CHAN=""; O_SOLO=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --ssid) O_SSID="${2-}"; shift 2 || die "--ssid needs a value";;
       --psk)  O_PSK="${2-}";  shift 2 || die "--psk needs a value";;
       --band) O_BAND="${2-}"; shift 2 || die "--band needs bg or a";;
+      --channel) O_CHAN="${2-}"; shift 2 || die "--channel needs a number";;
+      --solo) O_SOLO=1; shift;;
       *) die "Unknown option: $1";;
     esac
   done
   [ -z "$O_BAND" ] || [ "$O_BAND" = bg ] || [ "$O_BAND" = a ] || die "--band must be bg (2.4 GHz) or a (5 GHz)"
-  [ -z "$O_PSK" ] || [ "${#O_PSK}" -ge 8 ] || die "Password must be at least 8 characters."
+  [ -z "$O_SSID" ] || valid_ssid "$O_SSID" || die "SSID must be 1-32 bytes without control characters."
+  [ -z "$O_PSK" ]  || valid_psk "$O_PSK" || die "Password must be 8-63 printable ASCII characters."
+  [ -z "$O_CHAN" ] || [[ $O_CHAN =~ ^[0-9]{1,3}$ ]] || die "--channel must be a number"
+  [ -z "$O_CHAN" ] || O_CHAN=$((10#$O_CHAN))   # "011" is channel 11, not octal
 }
 
 modify_with() {   # ssid psk band  (empty = leave alone)
@@ -269,42 +537,66 @@ modify_with() {   # ssid psk band  (empty = leave alone)
 
 restore_orig() {
   [ -f "$ORIG" ] || return 0
+  [ "$SKIP_RESTORE" = 1 ] && return 0
+  local o_ssid="" o_psk="" o_band=""
   # shellcheck disable=SC1090
   . "$ORIG"
-  nmcli connection modify "$CON" 802-11-wireless.ssid "$o_ssid" wifi-sec.psk "$o_psk" 802-11-wireless.band "$o_band" >/dev/null 2>&1 \
-    && rm -f "$ORIG"
+  if nmcli connection modify "$CON" 802-11-wireless.ssid "$o_ssid" wifi-sec.psk "$o_psk" 802-11-wireless.band "$o_band" >/dev/null 2>&1; then
+    rm -f "$ORIG"
+  else
+    echo "Warning: could not restore your saved hotspot settings (kept in $ORIG)." >&2
+  fi
 }
 
-# The stock firmware (0.29.29.5) is just below the kernel's BEACON_FILTER
-# threshold (0.29.29.7), so the driver advertises only one channel. The newer
-# firmware is copied into XDG state once; the /sys override itself is cleared
-# by reboot, so nothing about the driver changes permanently.
+# channel -> MHz for a band (bg|a); empty when the channel is out of range
+chan_freq() {
+  local band="$1" ch="$2"
+  if [ "$band" = bg ]; then
+    [ "$ch" -ge 1 ] && [ "$ch" -le 13 ] && echo $((2407 + 5 * ch))
+  else
+    [ "$ch" -ge 36 ] && [ "$ch" -le 165 ] && echo $((5000 + 5 * ch))
+  fi
+}
+
+# ----------------------------------------------------------------- firmware
+
+fw_ok() { # file: sane size, not an HTML error page, and matches the pin when one is set
+  local f="$1" sz
+  sz="$(stat -c %s "$f" 2>/dev/null || echo 0)"
+  [ "$sz" -ge 50000 ] && [ "$sz" -le 8000000 ] || return 1
+  [ "$(head -c 1 "$f")" != "<" ] || return 1
+  [ -z "$FW_SHA256" ] || printf '%s  %s\n' "$FW_SHA256" "$f" | sha256sum -c --status - 2>/dev/null
+}
+
 ensure_firmware() {
-  [ -f "$FW_DIR/rtw89/rtw8852b_fw-1.bin" ] && return 0
-  have curl || die "curl is needed once to fetch the newer rtw89 firmware."
-  mkdir -p "$FW_DIR/rtw89" || die "Could not create $FW_DIR/rtw89"
-  curl -fsSL --max-time 120 \
-    -o "$FW_DIR/rtw89/rtw8852b_fw-1.bin" \
-    https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw89/rtw8852b_fw-1.bin \
-    || die "Could not download the newer rtw89 firmware (check the internet)."
+  if [ -f "$FW_FILE" ] && fw_ok "$FW_FILE"; then return 0; fi
+  have curl || { echo "curl is needed once to fetch the newer rtw89 firmware." >&2; return 1; }
+  mkdir -p "$FW_DIR/rtw89" || { echo "Could not create $FW_DIR/rtw89" >&2; return 1; }
+  local tmp="$FW_FILE.part"
+  rm -f "$tmp" "$FW_FILE"
+  curl -fsSL --max-time 120 -o "$tmp" "$FW_URL" || { rm -f "$tmp"; echo "Could not download the newer rtw89 firmware (check the internet)." >&2; return 1; }
+  fw_ok "$tmp" || { rm -f "$tmp"; echo "Downloaded firmware failed verification (size${FW_SHA256:+ or sha256 pin})." >&2; return 1; }
+  mv -f "$tmp" "$FW_FILE" || { echo "Could not store the firmware." >&2; return 1; }
+  if [ -z "$FW_SHA256" ]; then
+    echo "Note: firmware is not pinned. sha256: $(sha256sum "$FW_FILE" | awk '{print $1}')" >&2
+    echo "      Pin it with: export HOTSPOTCTL_FW_SHA256=<that value>" >&2
+  fi
 }
 
 # The driver reload drops the client. NM does reconnect on its own, but only
 # after ~16 s, and firing a second activation while it is associating tears the
 # link down again ("disconnecting for new activation request"). So activate the
 # exact same connection as soon as the device is usable, then just watch NM.
-# Nothing is written to the profile: this only brings up what was already up.
 reconnect_client() {
   local dev="$1" conn="$2" ssid="$3"
-  local state cur i tries=0
-  for i in $(seq 1 300); do                 # 30 s at 0.1 s per poll
+  local state cur tries=0
+  for _ in $(seq 1 300); do                 # 30 s at 0.1 s per poll
     state="$(nmcli -t -f DEVICE,STATE device 2>/dev/null | awk -F: -v d="$dev" '$1==d{print $2; exit}')"
-    cur="$(iw dev "$dev" info 2>/dev/null | sed -n 's/^[[:space:]]*ssid //p' | head -n 1)"
+    cur="$(dev_ssid "$dev")"
     if [ "$state" = connected ] && { [ -z "$ssid" ] || [ "$cur" = "$ssid" ]; }; then
       return 0
     fi
     if [ "$state" = connected ] && [ -n "$cur" ] && [ -n "$ssid" ] && [ "$cur" != "$ssid" ] && [ "$tries" -lt 2 ]; then
-      # NM picked a different saved network; go back to the original SSID.
       tries=$((tries + 1))
       echo "Wi-Fi returned on '$cur'; reconnecting to '$ssid'..." >&2
       nmcli device disconnect "$dev" >/dev/null 2>&1 || true
@@ -325,55 +617,56 @@ reconnect_client() {
   return 1
 }
 
+# mcc_switch on|off: reload the driver with/without the newer firmware, keeping the client.
+mcc_switch() {
+  local want="$1" dev conn="" ssid=""
+  if [ -f "$MODE" ]; then   # the reload destroys the hotspot's interfaces; stop it cleanly first
+    echo "Stopping the running hotspot before reloading the driver (start it again afterwards)." >&2
+    cmd_down >/dev/null 2>&1 || true
+  fi
+  dev="$(wifi_dev)"
+  if [ -n "$dev" ] && dev_connected "$dev"; then
+    conn="$(nmcli -g GENERAL.CONNECTION device show "$dev" 2>/dev/null)"
+    ssid="$(dev_ssid "$dev")"
+  fi
+  if [ "$want" = on ]; then
+    ensure_firmware || die "Firmware not available; 2-channel mode not enabled."
+    priv_run mcc-on "$FW_FILE" "$FW_SHA256" || die "Could not enable 2-channel mode (see $STATE_DIR/priv.log: $(priv_log_tail))."
+  else
+    priv_run mcc-off || die "Could not reset the firmware path (see $STATE_DIR/priv.log: $(priv_log_tail))."
+  fi
+  if [ -n "$dev" ] && [ -n "$ssid" ]; then
+    reconnect_client "$dev" "$conn" "$ssid" \
+      || echo "Warning: Wi-Fi has not reconnected yet (check: nmcli device status)." >&2
+  fi
+}
+
 cmd_mcc() {
   case "${1:-status}" in
-    status)
-      # Report what the driver actually advertises, not just the sysfs string.
-      if have iw && iw list 2>/dev/null | grep -q '#channels <= 2'; then
-        echo on
-      else
-        echo off
-      fi
-      ;;
+    status) if mcc_enabled; then echo on; else echo off; fi;;
+    hash)
+      [ -f "$FW_FILE" ] || die "No cached firmware yet ($FW_FILE). Run: hotspotctl mcc on"
+      sha256sum "$FW_FILE" | awk '{print $1}';;
     on)
-      local dev conn ssid
-      dev="$(wifi_dev)"
-      conn=""; ssid=""
-      if [ -n "$dev" ] && nmcli -t -f DEVICE,STATE device 2>/dev/null | grep -qx "$dev:connected"; then
-        conn="$(nmcli -g GENERAL.CONNECTION device show "$dev" 2>/dev/null)"
-        ssid="$(iw dev "$dev" info 2>/dev/null | sed -n 's/^[[:space:]]*ssid //p' | head -n 1)"
-      fi
-      ensure_firmware
-      write_priv_helper
-      priv "$PRIV" "$STATE_DIR" mcc-on || die "Could not enable 2-channel mode (see $STATE_DIR/priv.log)."
-      if [ -n "$dev" ] && [ -n "$ssid" ]; then
-        reconnect_client "$dev" "$conn" "$ssid" \
-          || echo "Warning: Wi-Fi has not reconnected yet (check: nmcli device status)." >&2
-      fi
-      echo on
-      ;;
+      if mcc_enabled; then echo on; return 0; fi
+      mcc_switch on; echo on;;
     off)
-      write_priv_helper
-      priv "$PRIV" "$STATE_DIR" mcc-off || die "Could not reset the firmware path (see $STATE_DIR/priv.log)."
-      echo off
-      ;;
-    *) die "Usage: hotspotctl mcc status|on|off";;
+      if ! mcc_enabled; then echo off; return 0; fi
+      mcc_switch off; echo off;;
+    *) die "Usage: hotspotctl mcc status|on|off|hash";;
   esac
 }
 
+# ------------------------------------------------------------------ commands
+
 cmd_status() {
   need_nm
-  if [ -f "$MODE" ] && grep -qx p2p "$MODE"; then
-    local go; go="$(cat "$GO_IF" 2>/dev/null || true)"
-    if [ -n "$go" ] && have iw && iw dev "$go" info 2>/dev/null | grep -q 'type P2P-GO'; then
-      echo up
-    else
-      echo down
-    fi
+  if mode_is p2p; then
+    if go_alive; then echo up; else echo down; fi
     return 0
   fi
-  if [ -f "$MODE" ] && grep -qx hostapd "$MODE"; then
-    if [ -f "$HP_PID" ] && ps -p "$(cat "$HP_PID")" >/dev/null 2>&1; then echo up; else echo down; fi
+  if mode_is hostapd; then
+    if hostapd_alive; then echo up; else echo down; fi
     return 0
   fi
   active && echo up || echo down
@@ -392,35 +685,43 @@ cmd_get() {
 cmd_set() {
   need_nm; parse_opts "$@"; ensure_profile
   modify_with "$O_SSID" "$O_PSK" "$O_BAND"
+  if [ -f "$ORIG" ]; then   # a temporary override is active: the new permanent values become the baseline
+    local o_ssid="" o_psk="" o_band=""
+    # shellcheck disable=SC1090
+    . "$ORIG"
+    [ -n "$O_SSID" ] && o_ssid="$O_SSID"
+    [ -n "$O_PSK" ]  && o_psk="$O_PSK"
+    [ -n "$O_BAND" ] && o_band="$O_BAND"
+    ( umask 077; printf 'o_ssid=%q\no_psk=%q\no_band=%q\n' "$o_ssid" "$o_psk" "$o_band" > "$ORIG" )
+  fi
   echo "saved"
 }
 
 cmd_up() {
   need_nm; parse_opts "$@"; ensure_profile
-  local differs=0
+  local differs=0 restart
   [ -n "$O_SSID" ] && [ "$O_SSID" != "$(prop 802-11-wireless.ssid)" ] && differs=1
   [ -n "$O_PSK" ]  && [ "$O_PSK"  != "$(prop 802-11-wireless-security.psk)" ] && differs=1
   [ -n "$O_BAND" ] && [ "$O_BAND" != "$(cur_band)" ] && differs=1
+  restart="$differs"; [ -n "$O_CHAN" ] && restart=1; [ "$O_SOLO" = 1 ] && restart=1
 
-  if [ -f "$MODE" ] && grep -qx p2p "$MODE" && have iw &&
-     [ -f "$GO_IF" ] && iw dev "$(cat "$GO_IF")" 2>/dev/null | grep -q 'type P2P-GO'; then
-    [ "$differs" = 0 ] && { echo "already up"; return 0; }
-    cmd_down >/dev/null 2>&1 || true
-  elif [ -f "$MODE" ] && grep -qx hostapd "$MODE" &&
-     [ -f "$HP_PID" ] && ps -p "$(cat "$HP_PID")" >/dev/null 2>&1; then
-    [ "$differs" = 0 ] && { echo "already up"; return 0; }
-    cmd_down >/dev/null 2>&1 || true
-  elif [ -f "$MODE" ] && grep -qx hostapd "$MODE" &&
-       have iw && iw dev 2>/dev/null | grep -q "Interface $AP_IF"; then
+  if mode_is p2p && go_alive; then
+    [ "$restart" = 0 ] && { echo "already up"; return 0; }
+    SKIP_RESTORE=1 cmd_down >/dev/null 2>&1 || true; SKIP_RESTORE=0
+  elif mode_is hostapd && hostapd_alive; then
+    [ "$restart" = 0 ] && { echo "already up"; return 0; }
+    SKIP_RESTORE=1 cmd_down >/dev/null 2>&1 || true; SKIP_RESTORE=0
+  elif mode_is hostapd && ap_if_exists; then
     # Stale interface from a crashed/dead hostapd: clean it before restarting.
     cmd_down >/dev/null 2>&1 || true
   elif active; then
-    [ "$differs" = 0 ] && { echo "already up"; return 0; }
+    [ "$restart" = 0 ] && { echo "already up"; return 0; }
     nmcli connection down "$CON" >/dev/null 2>&1
   fi
+
+  mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
   if [ "$differs" = 1 ]; then
     if [ ! -f "$ORIG" ]; then      # remember the user's own values once
-      mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
       ( umask 077; printf 'o_ssid=%q\no_psk=%q\no_band=%q\n' \
           "$(prop 802-11-wireless.ssid)" "$(prop 802-11-wireless-security.psk)" "$(cur_band)" > "$ORIG" )
     fi
@@ -429,129 +730,132 @@ cmd_up() {
     modify_with "" "" ""
   fi
 
+  local ssid psk
+  ssid="$(prop 802-11-wireless.ssid)"; psk="$(prop 802-11-wireless-security.psk)"
+  valid_ssid "$ssid" || up_fail "The saved SSID is not usable (1-32 bytes, no control characters)."
+  valid_psk "$psk" || up_fail "The saved password is not usable (8-63 printable ASCII characters)."
+
   # The hotspot must not depend on Wi-Fi being connected: only the radio has to be on.
   if ! nmcli radio wifi | grep -qx enabled; then
     nmcli radio wifi on || up_fail "Could not switch the Wi-Fi radio on (hardware switch / airplane mode?)."
     for _ in $(seq 1 50); do nmcli -t -f TYPE,STATE device | grep -q '^wifi:unavailable' || break; sleep 0.1; done
   fi
 
-  local dev ap_dev chan band; dev="$(wifi_dev)"; band="$(cur_band)"
+  local dev chan band; dev="$(wifi_dev)"; band="$(cur_band)"
   # Right after a driver reload the interface may not exist for a moment.
-  for i in $(seq 1 50); do [ -n "$dev" ] && break; sleep 0.1; dev="$(wifi_dev)"; done
+  for _ in $(seq 1 50); do [ -n "$dev" ] && break; sleep 0.1; dev="$(wifi_dev)"; done
   [ -n "$dev" ] || up_fail "No Wi-Fi adapter found."
-  ap_dev="$dev"; [ "$band" = a ] && chan=36 || chan=6
 
-  if nmcli -t -f DEVICE,STATE device | grep -qx "$dev:connected"; then
+  chan=6; [ "$band" = a ] && chan=36
+  if [ -n "$O_CHAN" ]; then
+    [ -n "$(chan_freq "$band" "$O_CHAN")" ] || up_fail "Channel $O_CHAN is not valid for the $( [ "$band" = a ] && echo 5 || echo 2.4 ) GHz band."
+    chan="$O_CHAN"
+  fi
+
+  if [ "$O_SOLO" = 1 ] && dev_connected "$dev"; then
+    echo "Solo mode: disconnecting the Wi-Fi client so the radio serves only the hotspot." >&2
+    echo "           Reconnect later with: hotspotctl wifi up" >&2
+    nmcli device disconnect "$dev" >/dev/null 2>&1 || up_fail "Could not disconnect the Wi-Fi client."
+    for _ in $(seq 1 30); do dev_connected "$dev" || break; sleep 0.1; done
+  fi
+
+  if dev_connected "$dev"; then
     have iw || up_fail "'iw' is needed for Wi-Fi + hotspot at the same time (sudo apt install iw)."
     have hostapd || up_fail "'hostapd' is needed for Wi-Fi + hotspot at the same time (sudo apt install hostapd)."
-    local cinfo freq sta_band
-    cinfo="$(iw dev "$dev" info | awk '/channel/{gsub(/\(/,"",$3); print $2, $3}')"
-    chan="${cinfo%% *}"; freq="${cinfo##* }"
-    [ -n "$chan" ] || up_fail "Could not read the current Wi-Fi channel."
+
+    local cinfo freq sta_band sta_chan
+    cinfo="$(dev_chan "$dev")"
+    sta_chan="${cinfo%% *}"; freq="${cinfo##* }"
+    [ -n "$sta_chan" ] || up_fail "Could not read the current Wi-Fi channel."
     sta_band=bg; [ "$freq" -ge 3000 ] 2>/dev/null && sta_band=a
+
     if [ "$sta_band" != "$band" ]; then
       # Different bands need the driver's 2-channel MCC combination, which the
       # stock firmware 0.29.29.5 does not expose. Switching to the newer
       # firmware needs one module reload per boot (Wi-Fi drops briefly).
       have wpa_cli || up_fail "'wpa_cli' is needed for two-band mode (sudo apt install wpasupplicant)."
       local orig_ssid orig_conn
-      orig_ssid="$(iw dev "$dev" info 2>/dev/null | sed -n 's/^[[:space:]]*ssid //p' | head -n 1)"
+      orig_ssid="$(dev_ssid "$dev")"
       orig_conn="$(nmcli -g GENERAL.CONNECTION device show "$dev" 2>/dev/null)"
-      ensure_firmware
-      if ! iw list 2>/dev/null | grep -q '#channels <= 2'; then
+
+      if ! mcc_enabled; then
         echo "Enabling 2-channel mode once (Wi-Fi will drop briefly)..." >&2
-        write_priv_helper
-        priv "$PRIV" "$STATE_DIR" mcc-on \
-          || up_fail "Could not enable 2-channel mode (see $STATE_DIR/priv.log)."
-        # Reconnect immediately with the connection that was active before the
-        # reload. The old code waited ~20 s and then sent a second `wifi
-        # connect` while NM was associating, which cut the link again.
+        ensure_firmware || up_fail "Firmware not available; two-band hotspot not started."
+        priv_run mcc-on "$FW_FILE" "$FW_SHA256" \
+          || up_fail "Could not enable 2-channel mode (see $STATE_DIR/priv.log: $(priv_log_tail))."
+        # Reconnect immediately with the connection that was active before the reload.
         reconnect_client "$dev" "$orig_conn" "$orig_ssid" \
           || up_fail "Wi-Fi did not reconnect after the reload (check: nmcli device status)."
-        cinfo="$(iw dev "$dev" info | awk '/channel/{gsub(/\(/,"",$3); print $2, $3}')"
-        freq="${cinfo##* }"; sta_band=bg; [ "$freq" -ge 3000 ] 2>/dev/null && sta_band=a
+        cinfo="$(dev_chan "$dev")"; freq="${cinfo##* }"; sta_chan="${cinfo%% *}"
+        sta_band=bg; [ "$freq" -ge 3000 ] 2>/dev/null && sta_band=a
       fi
+
       if [ "$sta_band" != "$band" ]; then
-        local go_freq ssid psk
-        [ "$band" = bg ] && go_freq=2437 || go_freq=5180
-        ssid="$(prop 802-11-wireless.ssid)"; psk="$(prop 802-11-wireless-security.psk)"
-        mkdir -p "$STATE_DIR"
-        write_priv_helper
-        priv "$PRIV" "$STATE_DIR" p2p-start "$dev" "$go_freq" "$ssid" "$psk" \
-          || up_fail "Two-band hotspot failed (see $STATE_DIR/priv.log)."
-        echo p2p > "$MODE"
+        local go_freq
+        go_freq="$(chan_freq "$band" "$chan")"
+        echo p2p > "$MODE"   # recorded first so `down` can clean up a half-started hotspot
+        if ! priv_run p2p-start "$dev" "$go_freq" "$ssid" "$psk"; then
+          local why; why="$(priv_log_tail)"
+          priv_run p2p-stop "$dev" >/dev/null 2>&1; rm -f "$MODE"
+          up_fail "Two-band hotspot failed (see $STATE_DIR/priv.log: $why)."
+        fi
+        echo "Note: client and hotspot are on different bands, so the radio time-slices between" >&2
+        echo "      two channels and the hotspot is periodically off-air (latency jitter)." >&2
+        echo "      For steady latency use: hotspotctl up --solo   (see README, Performance)" >&2
         echo "up"
         return 0
       fi
-      # Wi-Fi came back on the hotspot's band: the ordinary same-band path
-      # below works, and the newer firmware is harmless in that mode.
+      # Wi-Fi came back on the hotspot's band: the ordinary same-band path works.
     fi
+
+    # Same band: the hotspot must use the client's channel.
+    chan="$sta_chan"
+    [ -z "$O_CHAN" ] || [ "$O_CHAN" = "$chan" ] \
+      || echo "Note: --channel ignored; the hotspot has to follow the Wi-Fi client on channel $chan." >&2
+
     # Concurrent mode. NM cannot hand a second virtual interface on the same
     # phy to wpa_supplicant ("couldn't grab this interface"), so use hostapd +
     # dnsmasq directly and let NM keep managing only the Wi-Fi client.
-    local mac last phy ssid psk hwm
-    mac="$(cat "/sys/class/net/$dev/address")"; last=$(( (0x${mac##*:} + 1) % 256 ))
+    local mac last phy hwm
+    mac="$(iw dev "$dev" info | awk '/addr/{print $2; exit}')"
+    last=$(( (0x${mac##*:} + 1) % 256 ))
     phy="$(iw dev "$dev" info | awk '/wiphy/{print "phy" $2; exit}')"
-    ssid="$(prop 802-11-wireless.ssid)"; psk="$(prop 802-11-wireless-security.psk)"
     hwm=g; [ "$band" = a ] && hwm=a
-    mkdir -p "$STATE_DIR"
-    cat > "$HP_CONF" <<EOF
-interface=$AP_IF
-driver=nl80211
-ssid=$ssid
-hw_mode=$hwm
-channel=$chan
-auth_algs=1
-wpa=2
-wpa_passphrase=$psk
-wpa_key_mgmt=WPA-PSK
-rsn_pairwise=CCMP
-EOF
-    cat > "$DM_CONF" <<EOF
-interface=$AP_IF
-bind-interfaces
-listen-address=10.42.0.1
-dhcp-range=10.42.0.2,10.42.0.30,255.255.255.0,12h
-no-resolv
-no-hosts
-EOF
-    chmod 600 "$HP_CONF" "$DM_CONF"
-    write_priv_helper
-    priv "$PRIV" "$STATE_DIR" start "${phy:-phy0}" "$(printf '%s:%02x' "${mac%:*}" "$last")" \
-      || up_fail "hotspot fallback failed (see $HP_CONF; helper log: $(tail -n 12 "$STATE_DIR/priv.log" 2>/dev/null | tr '\n' ' '))."
     echo hostapd > "$MODE"
+    if ! priv_run start "${phy:-phy0}" "$(printf '%s:%02x' "${mac%:*}" "$last")" "$dev" "$hwm" "$chan" "$ssid" "$psk"; then
+      local why; why="$(priv_log_tail)"
+      priv_run stop "$dev" >/dev/null 2>&1; rm -f "$MODE"
+      up_fail "hotspot fallback failed (helper log: $why)."
+    fi
     echo "up"
     return 0
   fi
 
   nmcli connection modify "$CON" connection.interface-name "$dev" 802-11-wireless.channel "$chan" || up_fail "Could not set channel/interface."
   nmcli connection up "$CON" ifname "$dev" >/dev/null || up_fail "Hotspot failed to start (does the adapter support AP mode? iw list | grep -A8 'Supported interface modes')."
-  mkdir -p "$STATE_DIR" && echo nm > "$MODE"
+  echo nm > "$MODE"
   echo "up"
 }
 
 cmd_down() {
   need_nm
-  if [ -f "$MODE" ] && grep -qx p2p "$MODE"; then
-    write_priv_helper
-    priv "$PRIV" "$STATE_DIR" p2p-stop "$(wifi_dev)" \
-      || echo "could not stop P2P-GO (see $STATE_DIR/priv.log)" >&2
+  if mode_is p2p; then
+    priv_run p2p-stop "$(wifi_dev)" || echo "could not stop P2P-GO (see $STATE_DIR/priv.log)" >&2
     rm -f "$MODE"
     restore_orig
     echo "down"
     return 0
   fi
-  if [ -f "$MODE" ] && grep -qx hostapd "$MODE"; then
-    write_priv_helper
-    priv "$PRIV" "$STATE_DIR" stop || echo "could not stop hostapd fallback (remove $AP_IF manually)" >&2
+  if mode_is hostapd; then
+    priv_run stop "$(wifi_dev)" || echo "could not stop hostapd fallback (remove $AP_IF manually)" >&2
     rm -f "$MODE"
     restore_orig
     echo "down"
     return 0
   fi
   active && nmcli connection down "$CON" >/dev/null 2>&1
-  if have iw && iw dev 2>/dev/null | grep -q "Interface $AP_IF"; then
-    priv "$(command -v iw)" dev "$AP_IF" del || echo "could not remove $AP_IF (remove it later: sudo iw dev $AP_IF del)" >&2
+  if ap_if_exists; then
+    priv_run stop "$(wifi_dev)" || echo "could not remove $AP_IF (remove it later: sudo iw dev $AP_IF del)" >&2
   fi
   rm -f "$MODE"
   restore_orig
@@ -568,7 +872,7 @@ cmd_wifi() {
   case "$sub" in
     status)
       local dev; dev="$(wifi_dev)"
-      [ -n "$dev" ] && nmcli -t -f DEVICE,STATE device 2>/dev/null | grep -qx "$dev:connected" && echo up || echo down
+      [ -n "$dev" ] && dev_connected "$dev" && echo up || echo down
       ;;
     up|down)
       local dev; dev="$(wifi_dev)"
@@ -584,13 +888,69 @@ cmd_wifi() {
   esac
 }
 
+# Read-only report for latency debugging; needs no root and never prints the password.
+cmd_diag() {
+  need_nm
+  echo "== hotspotctl diag  $(date '+%F %T') =="
+  echo "status : $(cmd_status)   mode: $(cat "$MODE" 2>/dev/null || echo '-')"
+  echo "profile: ssid='$(prop 802-11-wireless.ssid)' band=$(cur_band) channel='$(prop 802-11-wireless.channel)'"
+  have iw || { echo "iw is not installed (sudo apt install iw)"; return 0; }
+
+  echo; echo "-- interfaces (name type channel) --"
+  iw dev | awk '
+    /Interface/ {if (n) print n, t, c; n=$2; t="-"; c="(no channel)"}
+    /^[ \t]+type/ {t=$2}
+    /channel/ {c=$0; sub(/^[ \t]+/, "", c)}
+    END {if (n) print n, t, c}'
+  local nch; nch="$(iw dev | awk '/channel/{print $2}' | sort -u | wc -l)"
+  if [ "$nch" -ge 2 ]; then
+    echo "!! interfaces are on $nch different channels: the radio time-slices (MCC) and the"
+    echo "   hotspot is off-air part of the time. Expect jitter; try: hotspotctl up --solo"
+  fi
+  echo "two-channel combination advertised: $(cmd_mcc status)"
+
+  echo; echo "-- power save (client power save adds wake-up latency) --"
+  local n
+  for n in $(iw dev | awk '/Interface/{print $2}'); do
+    echo "$n: $(iw dev "$n" get power_save 2>/dev/null | sed 's/^Power save: //')"
+  done
+
+  local aps; aps="$(iw dev | awk '/Interface/{n=$2} /type (AP|P2P-GO)/{print n}')"
+  for n in $aps; do
+    echo; echo "-- stations on $n (low signal / high retries = RF trouble, not scheduling) --"
+    iw dev "$n" station dump 2>/dev/null | grep -E 'Station|inactive time|signal:|signal avg|tx bitrate|rx bitrate|tx retries|tx failed|beacon loss|expected throughput' || echo "(none)"
+    echo "-- channel load on $n (busy% high = congested channel) --"
+    iw dev "$n" survey dump 2>/dev/null | awk '
+      /frequency:/ {if (inuse && act > 0) printf "busy %.0f%%  rx %.0f%%  tx %.0f%%  noise %s dBm\n", 100*busy/act, 100*rx/act, 100*tx/act, noise
+                    inuse = ($0 ~ /in use/); act = busy = rx = tx = 0; noise = "?"; if (inuse) print $0}
+      /noise:/ {noise = $2}
+      /channel active time/ {act = $4}
+      /channel busy time/ {busy = $4}
+      /channel receive time/ {rx = $4}
+      /channel transmit time/ {tx = $4}
+      END {if (inuse && act > 0) printf "busy %.0f%%  rx %.0f%%  tx %.0f%%  noise %s dBm\n", 100*busy/act, 100*rx/act, 100*tx/act, noise}'
+  done
+
+  echo; echo "-- rtw89 --"
+  local f
+  for f in /sys/module/rtw89_pci/parameters/* /sys/module/rtw89_core/parameters/*; do
+    [ -r "$f" ] && echo "$(basename "$(dirname "$(dirname "$f")")").$(basename "$f") = $(cat "$f" 2>/dev/null)"
+  done
+  journalctl -k -b --no-pager 2>/dev/null | grep -iE 'rtw89.*(firmware|fw)' | tail -n 2
+  return 0
+}
+
+# ---------------------------------------------------------------- dispatch
+
 case "${1:-}" in
   status) cmd_status;;
   get)    shift; cmd_get "$@";;
-  set)    shift; cmd_set "$@";;
-  up)     shift; cmd_up "$@";;
-  down)   cmd_down;;
+  set)    shift; lock; cmd_set "$@";;
+  up)     shift; lock; cmd_up "$@";;
+  down)   lock; cmd_down;;
   wifi)   shift; cmd_wifi "$@";;
-  mcc)    shift; cmd_mcc "$@";;
-  *) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 1;;
+  mcc)    shift; case "${1:-status}" in on|off) lock;; esac; cmd_mcc "$@";;
+  diag)   cmd_diag;;
+  _helper) helper_text;;   # for tests/linting: print the privileged script
+  *) usage; exit 1;;
 esac

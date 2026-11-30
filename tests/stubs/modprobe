@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+S="${STUB_DIR:?}"
+echo "modprobe $*" >> "$S/calls.log"
+[ "$1" = -r ] && exit 0
+# loading the driver with a firmware path set exposes the 2-channel combination
+if [ -s "${HOTSPOTCTL_TEST_FWPATH:-/nonexistent}" ] && [ -n "$(tr -d '\n' < "$HOTSPOTCTL_TEST_FWPATH")" ]; then touch "$S/mcc"; else rm -f "$S/mcc"; fi
+exit 0

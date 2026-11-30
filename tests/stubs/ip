@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+S="${STUB_DIR:?}"
+echo "ip $*" >> "$S/calls.log"
+flags() { if [ "$1" = up ]; then echo "<BROADCAST,MULTICAST,UP,LOWER_UP>"; else echo "<BROADCAST,MULTICAST>"; fi; }
+linklist() {
+    echo "3: wlp4s0: $(flags up) mtu 1500 state UP"
+    [ -f "$S/ap" ] && echo "5: ttvap0: $(flags "$([ -f "$S/apup" ] && echo up)") mtu 1500 state UP"
+    [ -f "$S/go" ] && echo "6: p2p-wlp4s0-0: $(flags up) mtu 1500 state UP"
+    return 0
+}
+case "$*" in
+    "-o link show") linklist ;;
+    "-o link show dev "*) linklist | grep ": $5:" ;;
+    "-o addr show dev "*) [ -f "$S/addr.$5" ] && echo "5: $5    inet 10.42.0.1/24 scope global $5" ;;
+    "addr add "*) eval "last=\${$#}"; touch "$S/addr.$last" ;;
+    "addr flush dev "*) rm -f "$S/addr.$4" ;;
+    "link set "*) [ "$4" = down ] && rm -f "$S/apup" ;;
+esac
+exit 0

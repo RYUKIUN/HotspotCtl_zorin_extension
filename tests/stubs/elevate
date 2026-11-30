@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# stands in for sudo/pkexec: records exactly what the privileged command line looks like
+echo "elevate $*" >> "${STUB_DIR:?}/calls.log"
+exec "$@"

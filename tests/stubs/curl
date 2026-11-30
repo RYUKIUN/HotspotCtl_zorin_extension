@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+S="${STUB_DIR:?}"
+echo "curl $*" >> "$S/calls.log"
+out=""; prev=""
+for a in "$@"; do [ "$prev" = -o ] && out="$a"; prev="$a"; done
+[ "${STUB_CURL_FAIL:-0}" = 1 ] && exit 22
+if [ "${STUB_CURL_HTML:-0}" = 1 ]; then echo "<html>error</html>" > "$out"; exit 0; fi
+head -c 60000 /dev/zero | tr '\0' 'F' > "$out"
+exit 0

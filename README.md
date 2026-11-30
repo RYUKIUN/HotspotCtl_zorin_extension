@@ -40,7 +40,8 @@ If it reports that the extension does not exist, reload the shell once more and 
 The installer copies the extension to `~/.local/share/gnome-shell/extensions/` and symlinks `hotspotctl` to `~/.local/bin/`, so keep the cloned folder where it is. To remove everything:
 
 ```bash
-./install.sh --uninstall
+./install.sh --uninstall   # extension + symlink
+./install.sh --purge       # also deletes cached firmware and saved state
 ```
 
 ### Requirements
@@ -62,7 +63,7 @@ sudo systemctl mask hostapd   # optional: stops the package's own service from s
 ### The tile
 
 - **Click** the *Hotspot* tile to switch it on or off.
-- Open the arrow next to it → **Hotspot settings…** to set the SSID, password (8+ characters) and band (2.4 or 5 GHz). Changes apply the next time the hotspot starts.
+- Open the arrow next to it → **Hotspot settings…** to set the SSID (1–32 bytes), password (8–63 printable ASCII characters) and band (2.4 or 5 GHz). Changes apply the next time the hotspot starts.
 - GNOME's own Wi-Fi tile is unchanged and still controls the Wi-Fi radio.
 
 Settings live in the NetworkManager profile named `Hotspot`, the same one GNOME Settings → Wi-Fi uses, so everything stays in sync.
@@ -73,10 +74,14 @@ Settings live in the NetworkManager profile named `Hotspot`, the same one GNOME 
 hotspotctl status                          # prints "up" or "down"
 hotspotctl get ssid|psk|band               # band: bg = 2.4 GHz, a = 5 GHz
 hotspotctl set [--ssid S] [--psk P] [--band bg|a]    # permanent change
-hotspotctl up  [--ssid S] [--psk P] [--band bg|a]    # start; options are a TEMPORARY override
+hotspotctl up  [--ssid S] [--psk P] [--band bg|a] [--channel N] [--solo]
+                                           # start; ssid/psk/band are a TEMPORARY override
+                                           # restored by down. --channel picks the channel;
+                                           # --solo disconnects the client first (lowest jitter).
 hotspotctl down                            # stop, remove ttvap0, restore saved values
 hotspotctl wifi status|up|down             # control only the Wi-Fi client (never touches the radio)
-hotspotctl mcc status|on|off               # inspect/enable/reset different-band mode
+hotspotctl mcc status|on|off|hash          # inspect/enable/reset two-channel mode; hash prints sha256
+hotspotctl diag                            # read-only channels / power save / stations / channel load
 ```
 
 Example: start a throwaway 2.4 GHz network, then go back to your normal settings.
@@ -107,7 +112,9 @@ Notes on the same-band mode, in case you are debugging your own card:
 - `hostapd` has to start **before** the interface is brought up. It switches the interface to AP mode itself, and an earlier `ip link set up` fails with `EBUSY` because the driver allows only one `managed` interface.
 - On the development machine NetworkManager/wpa_supplicant could not take over the second interface, hence `hostapd` + `dnsmasq` instead.
 
-Everything privileged goes through one generated helper script (in `~/.local/state/hotspotctl/`), so a full start or stop needs only a single password prompt.
+Everything privileged goes through one generated helper script (in `~/.local/state/hotspotctl/`), so a full start or stop needs only a single password prompt. Its arguments — including the password — travel in a `0600` file rather than on the `sudo`/`pkexec` command line. A `flock` lock prevents two tile clicks (or a CLI call and a tile click) from racing each other.
+
+An optional polkit rule can be installed outside this repository to allow the helper without a graphical prompt; the installer does **not** touch system files.
 
 ### Different-band mode (Realtek `rtw89`)
 
@@ -122,11 +129,34 @@ When you ask for a different-band hotspot, `hotspotctl up` will:
 
 Measured on the development machine (29 Nov 2026): Wi-Fi client on channel 149 (5 GHz) with the hotspot on channel 6 (2.4 GHz) at the same time, with an ESP32 joining and streaming.
 
-`hotspotctl mcc status|on|off` lets you check, enable or reset step 2 manually. The `/sys` setting disappears at reboot; only the firmware file stays in the state directory.
+`hotspotctl mcc status|on|off|hash` lets you check, enable or reset step 2 manually, or print the sha256 of the cached firmware. Set `HOTSPOTCTL_FW_SHA256` to that value to pin it: a download or a load that does not match is refused. The `/sys` setting disappears at reboot; only the firmware file stays in the state directory. `mcc off` also reloads the driver, so the old firmware is really active again.
 
 > **Heads-up:** the first time you use this mode in a session, Wi-Fi drops briefly while the driver reloads. After enabling or disabling it, check `nmcli device status` (and e.g. `ping 8.8.8.8`) rather than assuming you are still online.
 
 This mode is specific to hardware that exposes the same limitation. On other adapters, same-band concurrent mode (or a hotspot without Wi-Fi) is what you get.
+
+## Performance: latency and jitter
+
+If packets to an ESP show 10–60 ms of swinging latency, first find out **which** problem it is. They leave different fingerprints:
+
+| Cause | Fingerprint | Fix |
+| --- | --- | --- |
+| **Radio time-slicing (MCC).** In different-band mode one radio alternates between the client channel and the hotspot channel; the hotspot is off-air for part of every ~100 ms cycle. | Delays repeat every ~100 ms, at the same phase of each cycle. | `hotspotctl up --solo` (client off, one channel), or keep client and hotspot on the same band. |
+| **Device power save / DTIM.** An ESP in modem sleep only wakes at beacons, so downlink frames wait for the next one. | Also periodic (beacon interval × DTIM). | On the ESP: `esp_wifi_set_ps(WIFI_PS_NONE)`. `hotspotctl` requests DTIM 1. |
+| **Interference / congestion / weak signal.** | Random, no period; `diag` shows high channel busy %, low signal or many retries. | Move the channel (`up --channel 1\|6\|11`), move the ESP closer. |
+| **Multicast or broadcast.** Sent after the DTIM beacon at the lowest basic rate. | Large, regular delays on those packets only. | Always send **unicast** to the ESP's IP (`10.42.0.x`). |
+
+Measure before changing anything:
+
+```bash
+tools/latency_probe.py 10.42.0.2 -d 30        # ICMP, 5 ms interval; --udp PORT if the ESP echoes UDP
+hotspotctl diag > diag.txt
+tools/latency_probe.py --selftest             # checks the analysis on a simulated link
+```
+
+The probe prints percentiles, jitter, a histogram and whether the delays repeat. Compare three runs on the same spot: current setup, `hotspotctl up --solo`, and same-band.
+
+`hotspotctl` already does the low-risk things: HT/WMM, DTIM 1 and OFDM-only rates on 2.4 GHz in same-band mode (with automatic fallback to the old minimal config), DTIM 1 for the P2P group, and it turns the PC's client power save off while the hotspot is up, restoring it on `down`. None of these removes MCC time-slicing — if the probe shows a ~100 ms period in different-band mode, `--solo` or same-band is the fix, not tuning. Kernel parameters such as `rtw89_core.disable_ps_mode=1` or `rtw89_pci.disable_aspm_l1=1` are persistent system changes and are left to you; on the development machine they did not remove the MCC jitter.
 
 ## Good to know
 
@@ -138,7 +168,7 @@ This mode is specific to hardware that exposes the same limitation. On other ada
 
 ## Testing
 
-`tests/run_test.sh` runs `hotspotctl` against a stub `nmcli` (set → up → override → restore → Wi-Fi client control → bad input):
+`tests/run_test.sh` runs `hotspotctl` against stub `nmcli`, `iw`, `ip`, `wpa_cli`, `hostapd`, `dnsmasq`, `modprobe` and `curl`. It covers all three modes, `--solo`, `--channel`, validation, firmware pinning, the lock, `diag` and the privileged helper. It checks logic, not the driver or the radio:
 
 ```bash
 tests/run_test.sh ./hotspotctl
@@ -146,7 +176,7 @@ tests/run_test.sh ./hotspotctl
 
 `tests/p2p_probe.sh` is a non-persistent probe that checks whether your card can run a P2P Group Owner on one band while the client stays on another.
 
-Verified on real hardware: hotspot without Wi-Fi, tile and settings dialog, same-band concurrent mode, different-band concurrent mode (ping and ESP32 join), and `wifi up|down` without dropping the connection. Not yet verified: the tile's exact position by eye, and USB-tethering stability after many mode switches.
+Verified on real hardware: hotspot without Wi-Fi, tile and settings dialog, same-band concurrent mode, different-band concurrent mode (ping and ESP32 join), and `wifi up|down` without dropping the connection. The newer latency tweaks, `--solo`, `--channel`, firmware pinning and `diag` are covered by stub tests but have not yet been tried on the real card. Also not yet verified: the tile's exact position by eye, and USB-tethering stability after many mode switches.
 
 ## Project layout
 
@@ -154,7 +184,8 @@ Verified on real hardware: hotspot without Wi-Fi, tile and settings dialog, same
 hotspotctl                              CLI that does all the work
 install.sh                              user-level installer / uninstaller
 gnome-extension/hotspot-tile@local/     Quick Settings tile (extension.js) and settings dialog (prefs.js)
-tests/                                  stub-based test and the P2P probe
+tools/latency_probe.py                  RTT / jitter probe that detects periodic delay (MCC, beacons)
+tests/                                  stub-based tests (tests/stubs) and the P2P probe
 ```
 
 ## License

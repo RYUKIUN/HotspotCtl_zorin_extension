@@ -38,6 +38,8 @@ class HotspotToggle extends QuickSettings.QuickMenuToggle {
         super._init({title: 'Hotspot', iconName: ICON, toggleMode: true});
         this._ext = ext;
         this._busy = false;
+        this._destroyed = false;
+        this.connect('destroy', () => { this._destroyed = true; });
         this.menu.setHeader(ICON, 'Wi-Fi Hotspot');
         this.menu.addAction('Hotspot settings…', () => this._ext.openPreferences());
         this.connect('clicked', () => this._onClicked());
@@ -48,19 +50,22 @@ class HotspotToggle extends QuickSettings.QuickMenuToggle {
         this._busy = true;
         const wantOn = this.checked;
         const r = await run([wantOn ? 'up' : 'down']);
+        this._busy = false;
+        if (this._destroyed) return;   // extension was disabled while the command ran
         if (!r.ok)
             Main.notifyError('Hotspot', r.err || 'Failed');
-        this._busy = false;
         await this.refresh();
     }
 
     async refresh() {
         if (this._busy) return;
         const st = await run(['status']);
+        if (this._destroyed) return;
         const on = st.out === 'up';
         this.set({checked: on});
         if (on) {
             const ssid = await run(['get', 'ssid']);
+            if (this._destroyed) return;
             this.subtitle = ssid.out || null;
         } else {
             this.subtitle = null;

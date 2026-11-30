@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# iw stub. Markers in $STUB_DIR: ap (ttvap0 exists), go (P2P-GO exists), mcc (2-channel combo)
+S="${STUB_DIR:?}"
+echo "iw $*" >> "$S/calls.log"
+client_up() { grep -q '"wlp4s0": "connected"' "$S/state.json" 2>/dev/null; }
+freq="${STUB_STA_FREQ:-5745}"
+if [ "$freq" -ge 5000 ]; then chan=$(( (freq - 5000) / 5 )); else chan=$(( (freq - 2407) / 5 )); fi
+show_if() {
+    case "$1" in
+    wlp4s0)
+        echo "Interface wlp4s0"; printf '\tifindex 3\n\taddr aa:bb:cc:dd:ee:10\n'
+        client_up && printf '\tssid HomeNet\n'
+        printf '\ttype managed\n\twiphy 0\n'
+        client_up && printf '\tchannel %s (%s MHz), width: 20 MHz, center1: %s MHz\n' "$chan" "$freq" "$freq"
+        return 0;;
+    ttvap0)
+        [ -f "$S/ap" ] || return 1
+        printf 'Interface ttvap0\n\ttype AP\n\twiphy 0\n\tchannel 6 (2437 MHz), width: 20 MHz\n'; return 0;;
+    p2p-wlp4s0-0)
+        [ -f "$S/go" ] || return 1
+        printf 'Interface p2p-wlp4s0-0\n\ttype P2P-GO\n\twiphy 0\n\tchannel 6 (2437 MHz), width: 20 MHz\n'; return 0;;
+    esac
+    return 1
+}
+case "$1" in
+dev)
+    if [ $# -eq 1 ]; then
+        echo "phy#0"
+        for n in wlp4s0 ttvap0 p2p-wlp4s0-0; do show_if "$n" | sed 's/^/\t/; s/^\t\t/\t\t/'; done
+        exit 0
+    fi
+    dev="$2"; shift 2
+    case "$1" in
+    info) show_if "$dev" || { echo "No such device" >&2; exit 237; } ;;
+    get) echo "Power save: $(cat "$S/ps.$dev" 2>/dev/null || echo on)" ;;
+    set) [ "$2" = power_save ] && echo "$3" > "$S/ps.$dev" ;;
+    del) case "$dev" in ttvap0) rm -f "$S/ap" "$S/apup";; p2p-*) rm -f "$S/go";; esac ;;
+    station) printf 'Station 11:22:33:44:55:66 (on %s)\n\tinactive time:\t20 ms\n\tsignal:  \t-48 dBm\n\ttx bitrate:\t72.2 MBit/s\n\ttx retries:\t3\n\ttx failed:\t0\n' "$dev" ;;
+    survey) printf 'Survey data from %s\n\tfrequency:\t\t\t2437 MHz [in use]\n\tnoise:\t\t\t\t-92 dBm\n\tchannel active time:\t\t1000 ms\n\tchannel busy time:\t\t250 ms\n\tchannel receive time:\t\t100 ms\n\tchannel transmit time:\t\t50 ms\n' "$dev" ;;
+    esac
+    ;;
+phy) touch "$S/ap" ;;
+list)
+    echo "	valid interface combinations:"
+    if [ -f "$S/mcc" ] || [ "${STUB_MCC:-0}" = 1 ]; then
+        echo "		 * #{ managed } <= 2, #{ P2P-GO } <= 1, total <= 3, #channels <= 2"
+    else
+        echo "		 * #{ managed } <= 2, #{ AP } <= 1, total <= 3, #channels <= 1"
+    fi
+    ;;
+esac
+exit 0
